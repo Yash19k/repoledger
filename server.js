@@ -20,6 +20,7 @@ const db = require("./src/db");
 const github = require("./src/github");
 const collector = require("./src/collector");
 const lookup = require("./src/public-lookup");
+const tasks = require("./src/tasks");
 
 const SESSION_COOKIE = "rl_session";
 const STATE_COOKIE = "rl_oauth_state";
@@ -80,10 +81,16 @@ function clientKey(ip = "") {
   return `${g[0].toString(16)}:${g[1].toString(16)}:${g[2].toString(16)}:${(g[3] & 0xff00).toString(16)}::/56`;
 }
 
-/** Fixed-window limiter. Keys are client networks (see clientKey) unless the caller passes its own. */
-function limiter(limit, windowMs) {
+let limiterWarnedAt = 0;
+
+/**
+ * Fixed-window limiter. Keys are client networks (see clientKey) unless the caller passes its own.
+ * Counts live in the database, so every copy of the server (each Lambda instance) shares them. If the database
+ * can't be reached, this process keeps its own counts instead, so limits still apply.
+ */
+function limiter(name, limit, windowMs) {
   const hits = new Map();
-  function allow(key) {
+  function allowLocal(key) {
     const now = Date.now();
     let e = hits.get(key);
     if (!e || e.reset < now) {
@@ -100,12 +107,25 @@ function limiter(limit, windowMs) {
     const now = Date.now();
     for (const [k, v] of hits) if (v.reset < now) hits.delete(k);
   }, Math.min(windowMs, 5 * 60 * 1000)).unref();
-  const middleware = (req, res, next) => {
-    const retry = allow(clientKey(req.ip));
+  /** Resolves to 0 when allowed, otherwise the seconds until the window resets. */
+  async function allow(key) {
+    try {
+      const { count, resetMs } = await db.hitRateLimit(name, key, windowMs);
+      return count <= limit ? 0 : Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
+    } catch (e) {
+      if (Date.now() - limiterWarnedAt > 60 * 1000) {
+        limiterWarnedAt = Date.now();
+        console.warn("Rate limits fell back to this process:", e.message);
+      }
+      return allowLocal(key);
+    }
+  }
+  const middleware = ah(async (req, res, next) => {
+    const retry = await allow(clientKey(req.ip));
     if (!retry) return next();
     res.set("Retry-After", String(retry));
     res.status(429).json({ error: "Too many requests. Try again shortly." });
-  };
+  });
   return { allow, middleware };
 }
 
@@ -203,14 +223,27 @@ const requestedRepos = (req, allowed) => {
 };
 
 // ---------------------------------------------------------------------------
-// Charting library: 5 MB, so it's compressed once (in the background) instead of on every request
+// Charting library: 5 MB, so it's compressed once instead of on every request. The AWS build compresses it ahead
+// of time (vendor/), since a Lambda response can't carry the raw file; otherwise it's compressed in the background.
 // ---------------------------------------------------------------------------
+
+const PREBUILT = path.join(__dirname, "vendor");
 
 let plotly = null;
 function plotlyBundle() {
   if (plotly) return plotly;
   const raw = fs.readFileSync(require.resolve("plotly.js-strict-dist-min/plotly-strict.min.js"));
   plotly = { raw, br: null, gzip: null, etag: `W/"${crypto.createHash("sha1").update(raw).digest("base64url")}"` };
+  const prebuilt = (ext) => {
+    try {
+      return fs.readFileSync(path.join(PREBUILT, `plotly.min.js.${ext}`));
+    } catch {
+      return null;
+    }
+  };
+  plotly.br = prebuilt("br");
+  plotly.gzip = prebuilt("gz");
+  if (plotly.br && plotly.gzip) return plotly;
   const brOpts = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length } };
   zlib.brotliCompress(raw, brOpts, (err, buf) => (err ? console.warn("Brotli failed:", err.message) : (plotly.br = buf)));
   zlib.gzip(raw, { level: 9 }, (err, buf) => (err ? console.warn("Gzip failed:", err.message) : (plotly.gzip = buf)));
@@ -240,14 +273,25 @@ function sendPlotly(req, res) {
 // Background collection for newly installed accounts
 // ---------------------------------------------------------------------------
 
-const collecting = new Set();
-function kickCollection(installationId) {
-  if (collecting.has(installationId)) return;
-  collecting.add(installationId);
-  collector
-    .collectInstallationById(installationId)
-    .catch((e) => console.error(`Collection for installation ${installationId} failed:`, e.message))
-    .finally(() => collecting.delete(installationId));
+// A collection that started longer ago than this has died (the worker gives up after 15 minutes and hands the rest
+// to a fresh run, which marks it again).
+const COLLECTING_STALE_MS = 20 * 60 * 1000;
+const isCollecting = (inst) => !!inst.collecting_since && Date.now() - new Date(inst.collecting_since).getTime() < COLLECTING_STALE_MS;
+
+/** Start collecting an installation in the background (the worker on AWS, this process locally). */
+async function kickCollection(inst) {
+  if (isCollecting(inst)) return;
+  try {
+    await db.markCollecting(inst.id);
+  } catch (e) {
+    console.error(`Marking installation ${inst.id} as collecting failed:`, e.message);
+  }
+  try {
+    await tasks.dispatch({ type: "collect", installationId: inst.id });
+  } catch (e) {
+    console.error(`Starting collection for installation ${inst.id} failed:`, e.message);
+    await db.clearCollecting(inst.id).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,10 +316,10 @@ function createApp() {
   app.use(express.json({ limit: "10kb" }));
   app.use(["/api", "/auth"], noStore);
 
-  const authLimit = limiter(30, 60 * 1000);
-  const apiLimit = limiter(config.RATE_LIMIT_API_PER_MIN, 60 * 1000);
-  const lookupStarts = limiter(config.RATE_LIMIT_LOOKUPS_PER_HOUR, 60 * 60 * 1000); // new public lookups per network
-  const collectKicks = limiter(1, 60 * 1000); // "Collect now" per user
+  const authLimit = limiter("auth", 30, 60 * 1000);
+  const apiLimit = limiter("api", config.RATE_LIMIT_API_PER_MIN, 60 * 1000);
+  const lookupStarts = limiter("lookup", config.RATE_LIMIT_LOOKUPS_PER_HOUR, 60 * 60 * 1000); // new public lookups per network
+  const collectKicks = limiter("collect", 1, 60 * 1000); // "Collect now" per user
 
   // ---- Health checks (for load balancers and uptime monitors) ----
 
@@ -325,8 +369,10 @@ function createApp() {
 
         // Record this person's installations of the app (personal accounts only for now).
         const installs = await gh.paginate("/user/installations?per_page=100", "installations");
+        const mine = [];
         for (const inst of installs) {
           if (inst.account.id !== me.id) continue;
+          mine.push(inst.id);
           await db.upsertInstallation({
             id: inst.id,
             account_id: inst.account.id,
@@ -344,8 +390,10 @@ function createApp() {
         if (previous) await db.deleteSession(sha256(previous)).catch(() => {});
         res.append("Set-Cookie", cookie(SESSION_COOKIE, sessionToken, { maxAge: config.SESSION_DAYS * 86400 }));
 
-        for (const inst of await db.installationsForUser(me.id)) {
-          if (!inst.last_collected_at && !inst.suspended) kickCollection(inst.id);
+        // Read back what was just written (not through the by-account index, which can lag a moment behind).
+        for (const id of mine) {
+          const inst = await db.getInstallation(id);
+          if (inst && !inst.last_collected_at && !inst.suspended) await kickCollection(inst);
         }
         res.redirect("/");
       } catch (e) {
@@ -392,7 +440,7 @@ function createApp() {
         })),
         repo_count: repos.length,
         has_data: repos.length ? await db.hasDataForUser(req.user.id) : false,
-        collecting: installs.some((i) => collecting.has(i.id)),
+        collecting: installs.some(isCollecting),
       });
     })
   );
@@ -438,17 +486,17 @@ function createApp() {
       const recent = installs.find(
         (i) => i.last_collected_at && Date.now() - new Date(i.last_collected_at).getTime() < MANUAL_COLLECT_COOLDOWN_MS
       );
-      if (recent && !installs.some((i) => collecting.has(i.id))) {
+      if (recent && !installs.some(isCollecting)) {
         return res.status(429).json({ error: "Your data was collected in the last 10 minutes. Try again later." });
       }
       // Even when collections keep failing (so there's no "last collected" time), don't let anyone restart them
       // in a loop: each start spends the app's shared GitHub rate limit.
-      const wait = collectKicks.allow(`user:${req.user.id}`);
+      const wait = await collectKicks.allow(`user:${req.user.id}`);
       if (wait) {
         res.set("Retry-After", String(wait));
         return res.status(429).json({ error: "A collection was started a moment ago. Try again in a minute." });
       }
-      installs.forEach((i) => kickCollection(i.id));
+      for (const inst of installs) await kickCollection(inst);
       res.json({ ok: true });
     })
   );
@@ -475,7 +523,7 @@ function createApp() {
         }
       }
       for (const inst of installs) {
-        if (collecting.has(inst.id)) collector.cancel(inst.id);
+        if (isCollecting(inst)) await collector.cancel(inst.id);
         await db.purgeRepos(await db.deleteInstallation(inst.id));
       }
       await db.deleteUser(req.user.id); // also removes sessions
@@ -493,26 +541,26 @@ function createApp() {
       if (!lookup.isValidLogin(login)) return res.status(400).json({ status: "invalid", error: "That isn't a valid GitHub username." });
 
       let profile = await db.getProfile(login);
-      let job = lookup.status(login);
+      let job = await lookup.status(login);
       const cached = profile && profile.fetched_at;
 
       if (lookup.isStale(profile) && job?.state !== "running") {
         if (job?.state === "not_found") return res.status(404).json({ status: "not_found" });
         if (job?.state === "error" && !cached) return res.status(502).json({ status: "error", error: job.message });
         if (!job) {
-          if (!lookup.hasCapacity()) {
+          if (!(await lookup.hasCapacity())) {
             // Checked before the per-network allowance, so waiting for a free slot doesn't use it up.
             if (!cached) {
               res.set("Retry-After", "5");
               return res.status(503).json({ status: "busy", error: "Lots of lookups right now. Waiting for a free slot…" });
             }
-          } else if (lookupStarts.allow(clientKey(req.ip)) === 0) {
-            lookup.start(login);
+          } else if ((await lookupStarts.allow(clientKey(req.ip))) === 0) {
+            await lookup.start(login);
           } else if (!cached) {
             return res.status(429).json({ status: "limited", error: "Too many lookups from your network. Try again later." });
           }
         }
-        job = lookup.status(login);
+        job = await lookup.status(login);
         profile = await db.getProfile(login);
       }
 
@@ -608,12 +656,10 @@ function configWarnings() {
   return warnings;
 }
 
-/** Hourly housekeeping: expired sessions and cached lookups nobody opens any more. */
+/** Hourly housekeeping for a long-running server (on AWS a schedule runs it in the worker instead). */
 async function maintenance() {
   try {
-    await db.deleteExpiredSessions();
-    const pruned = await db.pruneProfiles(config.PUBLIC_PROFILE_TTL_DAYS, lookup.runningLogins(), config.PUBLIC_MAX_PROFILES);
-    if (pruned) console.log(`Deleted ${pruned} old cached lookup(s).`);
+    await tasks.maintenance();
   } catch (e) {
     console.warn("Maintenance failed:", e.message);
   }

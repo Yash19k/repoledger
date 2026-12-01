@@ -1,4 +1,5 @@
-# RepoLedger web server.
+# RepoLedger web server (self-hosted; the AWS deploy uses Lambda instead, see README).
+# Needs DynamoDB: set TABLE_NAME, AWS_REGION and AWS credentials (or DYNAMODB_ENDPOINT).
 #   docker build -t repoledger .
 #   docker run -p 8600:8600 --env-file .env repoledger
 FROM node:22-alpine

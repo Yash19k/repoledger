@@ -3,10 +3,6 @@ const path = require("path");
 
 require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL must be set (see .env.example).");
-}
-
 const PORT = parseInt(process.env.PORT || "8600", 10);
 const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
 
@@ -29,13 +25,6 @@ function trustProxy(raw) {
   return raw; // a list of trusted addresses or subnets, e.g. "loopback, 10.0.0.0/8"
 }
 
-/** CA certificate for verified database TLS: inline PEM or a file path. */
-function readDatabaseCa() {
-  const v = process.env.DATABASE_SSL_CA;
-  if (!v) return null;
-  return v.includes("-----BEGIN") ? v.replace(/\\n/g, "\n") : fs.readFileSync(v, "utf8");
-}
-
 function readPrivateKey() {
   if (process.env.GITHUB_APP_PRIVATE_KEY) {
     // Hosting dashboards often store multi-line values with literal "\n".
@@ -50,9 +39,14 @@ function readPrivateKey() {
 module.exports = {
   APP_NAME: "RepoLedger",
 
-  DATABASE_URL: process.env.DATABASE_URL,
-  DATABASE_SSL_CA: readDatabaseCa(),
-  PG_POOL_MAX: intEnv("PG_POOL_MAX", 10),
+  // DynamoDB table (created by the AWS stack, or `npm run init-db` against DynamoDB Local).
+  TABLE_NAME: process.env.TABLE_NAME || "repoledger",
+  // Set for local development with DynamoDB Local, e.g. http://localhost:8000.
+  DYNAMODB_ENDPOINT: process.env.DYNAMODB_ENDPOINT || null,
+  AWS_REGION: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "ap-south-1",
+  // The worker Lambda that runs lookups and collections. Unset: they run inside this process (local development).
+  WORKER_FUNCTION: process.env.WORKER_FUNCTION || null,
+
   PORT,
   // The address people use to reach the site. Used for sign-in redirects and secure cookies.
   PUBLIC_URL,
@@ -76,8 +70,7 @@ module.exports = {
   STAR_HISTORY_MAX: 2000,
   // Cached lookups nobody has opened for this many days are deleted, so the database doesn't grow forever.
   PUBLIC_PROFILE_TTL_DAYS: intEnv("PUBLIC_PROFILE_TTL_DAYS", 30),
-  // At most this many cached lookups (least recently opened go first). Each takes roughly 0.2-0.7 MB, so the
-  // default keeps lookups under ~140 MB, leaving most of a free 500 MB database for owners' traffic.
+  // At most this many cached lookups (least recently opened go first).
   PUBLIC_MAX_PROFILES: intEnv("PUBLIC_MAX_PROFILES", 200),
   // Lookups that may run at once. Each one makes many GitHub requests, so keep this small.
   PUBLIC_LOOKUP_CONCURRENCY: intEnv("PUBLIC_LOOKUP_CONCURRENCY", 3),
@@ -86,7 +79,7 @@ module.exports = {
   RATE_LIMIT_API_PER_MIN: intEnv("RATE_LIMIT_API_PER_MIN", 600),
   RATE_LIMIT_LOOKUPS_PER_HOUR: intEnv("RATE_LIMIT_LOOKUPS_PER_HOUR", 30),
 
-  // Installations collected in parallel. Each installation has its own GitHub rate limit.
+  // Installations collected in parallel by `npm run collect`. Each installation has its own GitHub rate limit.
   COLLECT_CONCURRENCY: intEnv("COLLECT_CONCURRENCY", 4),
   // Give up on a GitHub request after this long, so one stuck connection can't hang a lookup or a sign-in.
   GITHUB_TIMEOUT_MS: intEnv("GITHUB_TIMEOUT_MS", 20000),

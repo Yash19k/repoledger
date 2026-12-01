@@ -18,3 +18,7 @@ npm-debug.log*
 # OS
 .DS_Store
 Thumbs.db
+
+# AWS deploy build output
+.aws-build/
+.aws-sam/

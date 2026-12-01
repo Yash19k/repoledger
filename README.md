@@ -37,27 +37,45 @@ RepoLedger signs people in through a **GitHub App** rather than a plain OAuth ap
   - Uninstalling on GitHub deletes them on the next collection run.
   - Removing a repo from the installation deletes that repo's traffic.
 
-The app's private key, client secret and database URL are the sensitive values. Keep them only in `.env` locally and in your host's secret settings.
+The app's private key, client secret and lookup token are the sensitive values. Keep them only in `.env` locally; on
+AWS they live in SSM Parameter Store as encrypted SecureString parameters.
 
 ## Stack
+
+Serverless on AWS (one CloudFormation stack, `aws/template.yaml`):
 
 | Part | Technology |
 |---|---|
 | Frontend | HTML, CSS and vanilla JavaScript (`public/`), charts with Plotly.js (CSP-safe build) |
-| Server | Node.js + Express (`server.js`) |
-| Collector | Node.js (`src/collector.js`), run by GitHub Actions every 6 hours |
-| Database | PostgreSQL (e.g. Supabase) |
+| Web | Node.js + Express (`server.js`) in a Lambda behind an API Gateway HTTP API (`lambda.js`) |
+| Background work | A worker Lambda: username lookups, collections, and two schedules (collect every 6 hours, housekeeping hourly) |
+| Database | DynamoDB, one on-demand table (`src/db.js` describes the keys) |
+| Secrets | SSM Parameter Store (SecureString) |
+
+```
+browser ──HTTPS──> API Gateway (HTTP API) ──> web Lambda (Express) ──> DynamoDB
+                                                   │ async invoke          ▲
+                                                   ▼                       │
+                    EventBridge schedules ──> worker Lambda ──> GitHub API ┘
+```
+
+The web function never does slow work itself: a Lambda is frozen once it has answered. It records a job in
+DynamoDB and hands it to the worker; the page polls the job's progress. Rate limits are counters in DynamoDB, so
+every Lambda instance shares them.
 
 ## Running locally
 
-Requires Node.js 20+ and a PostgreSQL database.
+Requires Node.js 20+ and Docker (for DynamoDB Local).
 
 ```bash
 npm install
-cp .env.example .env        # set DATABASE_URL (and optionally GITHUB_PUBLIC_TOKEN)
-npm run init-db             # creates or updates tables; safe to re-run
+docker run -d -p 8010:8000 --name repoledger-dynamodb amazon/dynamodb-local
+cp .env.example .env        # DYNAMODB_ENDPOINT=http://localhost:8010 (and optionally GITHUB_PUBLIC_TOKEN)
+npm run init-db             # creates the table; safe to re-run
 npm start                   # http://localhost:8600
 ```
+
+Locally there is no worker Lambda: lookups and collections run inside the server process.
 
 Username lookups work straight away. A `GITHUB_PUBLIC_TOKEN` (a GitHub token with no scopes) raises GitHub's limit from 60 to 5,000 requests per hour.
 
@@ -69,86 +87,69 @@ npm run create-app
 
 This opens GitHub with the app's name, URLs and read-only permissions filled in. Confirm, and the script saves the app's credentials to `.env`. Restart `npm start`.
 
-It uses `PUBLIC_URL` from `.env` for the sign-in callback, so set that to your real address before creating the app for production. You can add more callback URLs later in the app's settings on GitHub.
+It uses `PUBLIC_URL` from `.env` for the sign-in callback. You can add more callback URLs later in the app's settings on GitHub (for example your AWS address next to localhost).
 
-## Deploying
+## Deploying to AWS
 
-1. **Database:** create a PostgreSQL database and run `npm run init-db` against it. Re-run it after upgrading.
-2. **Web server:** deploy to any Node host (Render, Railway, Fly.io, AWS App Runner…) with `npm start`, or build the
-   `Dockerfile`. Set:
-   - `DATABASE_URL`
-   - `PUBLIC_URL` (your `https://` address)
-   - `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`
-   - `GITHUB_PUBLIC_TOKEN` (a token with **no scopes**; never reuse a personal token with repo access)
-   - `NODE_ENV=production`
-3. **GitHub App:** make sure its *Callback URL* is `https://<your-domain>/auth/callback` and its *Setup URL* is `https://<your-domain>/auth/installed`.
-4. **Scheduled collection:** add the repository secrets `DATABASE_URL`, `APP_ID` and `APP_PRIVATE_KEY`. The workflow in `.github/workflows/collect.yml` then collects every installation every six hours.
+Needs the AWS CLI (signed in) and the AWS SAM CLI.
 
-### Production checklist
+```bash
+npm run deploy
+```
 
-- **Health checks:** point the host's health check at `/healthz` (process is up). `/readyz` also checks the database.
-- **Proxies:** rate limits need each visitor's real IP. With one proxy in front (Render, Railway, Fly, an AWS load
-  balancer) the default works. With two (e.g. Cloudflare in front of Render) set `TRUST_PROXY=2`.
-- **Database TLS:** connections are encrypted but the certificate isn't verified unless you set `DATABASE_SSL_CA`
-  (path or PEM; Supabase publishes its CA under *Database settings → SSL*).
-- **One instance:** rate limits and lookup progress live in memory, so run a single web instance. That is plenty:
-  see *Capacity* below.
-- **Keep the schedule alive:** GitHub pauses scheduled workflows in public repositories after 60 days without
-  activity. If collection stops, any commit (or re-enabling the workflow in the Actions tab) restarts it. Traffic
-  older than 14 days can't be recovered, so check it now and then.
-- **Shutdown:** the server finishes in-flight requests on `SIGTERM`, so rolling deploys don't drop requests.
+The script:
+
+1. builds `.aws-build/` (app files, production dependencies, the charting library pre-compressed);
+2. saves `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_CLIENT_SECRET` and `GITHUB_PUBLIC_TOKEN` (from the environment or
+   `.env`) to SSM Parameter Store under `/repoledger/`;
+3. runs `sam deploy` for the `repoledger` stack, passing `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`
+   and `SOURCE_URL`;
+4. prints the address and checks `/readyz`.
+
+Then, once, in the GitHub App's settings: add `https://<address>/auth/callback` to its *Callback URLs* and set its
+*Setup URL* to `https://<address>/auth/installed`.
+
+Optional: `STACK_NAME`, `AWS_REGION`, and `DEPLOY_PUBLIC_URL` (when a custom domain points at the API).
+
+### Operations
+
+- **Health checks:** `/healthz` (process is up); `/readyz` also checks DynamoDB.
+- **Logs:** CloudWatch log groups `/aws/lambda/repoledger-web` and `/aws/lambda/repoledger-worker` (30 days).
+- **Run a task by hand:** `aws lambda invoke --function-name repoledger-worker --payload '{"type":"collect-all"}' --cli-binary-format raw-in-base64-out out.json`
+  (also `{"type":"maintenance"}`).
+- **Long collections:** a worker stops starting new repositories 90 seconds before its 15-minute limit and hands the
+  rest to a fresh invocation, so any number of repositories gets collected.
+- **Data is kept:** the table has point-in-time recovery and `DeletionPolicy: Retain`; deleting the stack leaves it.
+- **Cost ceiling:** the HTTP API is throttled to 100 requests/s (burst 200) and the worker to 10 tasks at once.
 
 ### Optional settings
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TRUST_PROXY` | `1` if `PUBLIC_URL` is https | Number of proxies in front of the app |
-| `DATABASE_SSL_CA` | unset | CA certificate to verify the database's TLS |
-| `PG_POOL_MAX` | `10` | Database connections per server |
 | `RATE_LIMIT_API_PER_MIN` | `600` | API requests per client network per minute |
 | `RATE_LIMIT_LOOKUPS_PER_HOUR` | `30` | New username lookups per client network per hour |
 | `PUBLIC_LOOKUP_CONCURRENCY` | `3` | Lookups running at once; others wait their turn |
 | `PUBLIC_PROFILE_TTL_DAYS` | `30` | Delete cached lookups not opened for this long |
-| `PUBLIC_MAX_PROFILES` | `200` | Most cached lookups kept (≈0.2–0.7 MB each) |
-| `COLLECT_CONCURRENCY` | `4` | Installations the collector reads in parallel |
+| `PUBLIC_MAX_PROFILES` | `200` | Most cached lookups kept |
+| `COLLECT_CONCURRENCY` | `4` | Installations `npm run collect` reads in parallel (on AWS each one is its own task) |
 | `GITHUB_TIMEOUT_MS` | `20000` | Give up on a GitHub request after this long |
+| `TRUST_PROXY` | `1` if `PUBLIC_URL` is https | Proxies in front of a self-hosted server (the AWS stack sets `loopback`) |
 
-## Capacity
+## Limits
 
-Measured on one Node process (Intel i5-12500H laptop, local PostgreSQL 18) with a year of data for 100 owners × 30
-repositories and 500 cached lookups. Every request came from a different IP, as real visitors would.
-
-| Request | Throughput | Median latency |
-|---|---|---|
-| Landing page | ~4,100 req/s | 10 ms |
-| Public profile (cached) | ~1,100 req/s | 43 ms |
-| Public profile data, 30 days | ~260 req/s | 190 ms at 50 concurrent |
-| Owner dashboard data, 30 days × 30 repos | ~110 req/s | 450 ms at 50 concurrent |
-| Owner dashboard data, 1 year × 30 repos | ~10 req/s | 1.8 s at 20 concurrent |
-| Realistic mix (above, weighted) | ~105 req/s | 24 ms at 5 concurrent, 550 ms at 50 |
-
-No request failed at any load up to 200 concurrent connections; past saturation, responses slow down instead of
-erroring. Memory peaked at ~470 MB.
-
-What that means in people, assuming an active visitor makes an API request every 10–20 seconds:
-
-- **The web server** handles roughly **1,000–2,000 people using it at the same moment**, or several hundred thousand
-  page views a day. It is not the first limit you'll hit.
-- **New username lookups** are limited by GitHub, not the server. Estimate: a lookup costs ~7–15 GitHub requests
-  per repository, so the 5,000/hour token budget covers roughly **10–20 new medium-sized accounts per hour**. Cached
-  lookups (6 hours) are free.
-- **Database storage** is the main limit on a free database. Measured: each tracked repository uses **~200 KB per
-  year**. A 500 MB free database holds about **1,500–1,800 repository-years** of traffic (e.g. 50–60 owners × 30
-  repositories for a year) next to the capped lookup cache (≤ ~140 MB). An 8 GB database holds about 40,000.
-- **Collection** runs in GitHub Actions with a 60-minute limit. Estimate: at ~3–5 seconds per repository and 4
-  installations in parallel, one run covers roughly **3,000 repositories**. Raise `COLLECT_CONCURRENCY` beyond that.
+- **New username lookups** are limited by GitHub, not AWS. A lookup costs ~7–15 GitHub requests per repository, so
+  the 5,000/hour token budget covers roughly **10–20 new medium-sized accounts per hour**. Cached lookups (6 hours)
+  are free.
+- **Cost:** everything is pay-per-use. Lambda, API Gateway and DynamoDB on-demand have free tiers (1 M Lambda
+  requests a month, 25 GB of DynamoDB storage); a small site costs cents a month.
 
 ## Scripts
 
 | Command | What it does |
 |---|---|
-| `npm start` | Run the web server |
+| `npm start` | Run the web server locally |
 | `npm run collect` | Collect stats for every installation once |
-| `npm run init-db` | Create or update the database schema |
+| `npm run init-db` | Create the DynamoDB table (DynamoDB Local) |
 | `npm run create-app` | Create the GitHub App and save its credentials |
-| `npm test` | Run the test suite (set `TEST_DATABASE_URL` to a database named `*test*` to include database tests) |
+| `npm run deploy` | Build and deploy the AWS stack |
+| `npm test` | Run the test suite (set `TEST_DYNAMODB_ENDPOINT=http://localhost:8010` to include database tests) |

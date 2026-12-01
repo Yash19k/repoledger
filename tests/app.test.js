@@ -3,8 +3,8 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 
 // An unreachable database, and no GitHub App configured, unless a test sets one up.
-process.env.DATABASE_URL = "postgresql://user:pass@127.0.0.1:1/nonexistent";
 process.env.PUBLIC_URL = "http://localhost:8600";
+delete process.env.WORKER_FUNCTION; // background tasks run in this process
 for (const k of ["GITHUB_APP_ID", "GITHUB_APP_SLUG", "GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET", "GITHUB_APP_PRIVATE_KEY"]) {
   delete process.env[k];
 }
@@ -15,18 +15,15 @@ const github = require("../src/github");
 
 // Snapshot real db functions so each test can stub freely.
 const realDb = { ...db };
-const failingPool = {
-  query: async () => {
-    throw new Error("Simulated connection failure");
-  },
-  connect: async () => {
+const failingClient = {
+  send: async () => {
     throw new Error("Simulated connection failure");
   },
 };
 
 beforeEach(() => {
   Object.assign(db, realDb);
-  db.getPool = () => failingPool;
+  db.client = () => failingClient;
   for (const k of ["GITHUB_APP_ID", "GITHUB_APP_SLUG", "GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET", "GITHUB_APP_PRIVATE_KEY"]) {
     config[k] = null;
   }
@@ -59,7 +56,6 @@ function signIn(repos = ["me/alpha"]) {
 
 test("stats queries return [] when the database is offline", async () => {
   const d = "2026-01-01";
-  assert.deepEqual(await db.fetchAll("SELECT 1"), []);
   assert.deepEqual(await db.getViews(["a/b"], d, d), []);
   assert.deepEqual(await db.getClones(["a/b"], d, d), []);
   assert.deepEqual(await db.getCommitActivity(["a/b"], d, d), []);
@@ -385,7 +381,11 @@ test("a lookup stops when the shared GitHub budget runs low", async () => {
       p.includes("/repos?") ? Array.from({ length: 60 }, (_, i) => ({ full_name: `bigacct/r${i}`, stargazers_count: 0 })) : [],
     totalCount: async () => 0,
   });
+  let finished = null;
   Object.assign(db, {
+    setJobTotal: async () => {},
+    addJobDone: async () => {},
+    finishJob: async (login, state, message) => (finished = { login, state, message }),
     replaceProfile: async () => [],
     purgeRepos: async () => {},
     upsertStarStats: async () => {},
@@ -394,16 +394,44 @@ test("a lookup stops when the shared GitHub budget runs low", async () => {
     markProfileFetched: async () => assert.fail("a lookup that ran out of budget must not be marked complete"),
   });
   try {
-    assert.equal(lookup.start("bigacct"), true);
-    for (let i = 0; i < 100 && lookup.status("bigacct")?.state === "running"; i++) await new Promise((r) => setTimeout(r, 10));
-    const job = lookup.status("bigacct");
-    assert.equal(job.state, "error");
-    assert.match(job.message, /rate limit/);
-    assert.ok(repoCalls < 60, `stopped early (${repoCalls} stats calls for 60 repos)`);
+    await lookup.run("bigacct");
   } finally {
     github.publicClient = realPublicClient;
     github.resetPublicRate();
   }
+  assert.equal(finished.state, "error");
+  assert.match(finished.message, /rate limit/);
+  assert.ok(repoCalls < 60, `stopped early (${repoCalls} stats calls for 60 repos)`);
+});
+
+test("a lookup that runs out of worker time stops and says so", async () => {
+  const lookup = require("../src/public-lookup");
+  const realPublicClient = github.publicClient;
+  github.publicClient = () => ({
+    json: async (p) => (p === "/users/slow" ? { id: 1, login: "slow", type: "User", public_repos: 9 } : null),
+    paginate: async () => Array.from({ length: 9 }, (_, i) => ({ full_name: `slow/r${i}`, stargazers_count: 0 })),
+    totalCount: async () => 0,
+  });
+  let finished = null;
+  let collected = 0;
+  Object.assign(db, {
+    setJobTotal: async () => {},
+    addJobDone: async () => collected++,
+    finishJob: async (login, state, message) => (finished = { state, message }),
+    replaceProfile: async () => [],
+    upsertStarStats: async () => {},
+    upsertIssuePrStats: async () => {},
+    hasStarHistory: async () => true,
+    markProfileFetched: async () => assert.fail("an unfinished lookup must not be marked complete"),
+  });
+  try {
+    await lookup.run("slow", { shouldStop: () => collected >= 2 });
+  } finally {
+    github.publicClient = realPublicClient;
+  }
+  assert.equal(finished.state, "error");
+  assert.match(finished.message, /took too long/);
+  assert.ok(collected < 9);
 });
 
 test("waiting for a free lookup slot doesn't use up the network's hourly allowance", async () => {
@@ -616,14 +644,6 @@ test("the GitHub client never sends a token outside the API, and every request h
   assert.ok(seen[0].signal instanceof AbortSignal);
 });
 
-test("database TLS is verified when a CA certificate is configured", () => {
-  const remote = "postgresql://u:p@db.example.com:5432/postgres";
-  assert.deepEqual(db.sslOption(remote, null), { rejectUnauthorized: false });
-  assert.deepEqual(db.sslOption(remote, "PEM"), { ca: "PEM", rejectUnauthorized: true });
-  assert.equal(db.sslOption(`${remote}?sslmode=verify-full`, "PEM"), undefined);
-  assert.equal(db.sslOption("postgresql://u:p@localhost:5432/x", "PEM"), undefined);
-});
-
 test("startup flags a broken private key and a missing lookup token", () => {
   const { configWarnings } = require("../server");
   config.GITHUB_APP_PRIVATE_KEY = "not a key";
@@ -636,4 +656,135 @@ test("startup flags a broken private key and a missing lookup token", () => {
   } finally {
     config.GITHUB_PUBLIC_TOKEN = realToken;
   }
+});
+
+// ---------------------------------------------------------------------------
+// AWS (Lambda) pieces
+// ---------------------------------------------------------------------------
+
+test("the Lambda adapter forwards requests faithfully and returns binary-safe responses", async () => {
+  const http = require("node:http");
+  const zlib = require("node:zlib");
+  const { forward } = require("../lambda")._test;
+  let seen = null;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
+      res.setHeader("Set-Cookie", ["a=1; Path=/", "b=2; Path=/"]);
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Type", "application/json");
+      res.write(zlib.gzipSync(JSON.stringify({ ok: true }))); // chunked, compressed: must survive byte-for-byte
+      res.end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const out = await forward(
+      {
+        rawPath: "/api/data",
+        rawQueryString: "repo=a&repo=b",
+        cookies: ["rl_session=t", "x=y"],
+        headers: { "content-type": "application/json", "x-forwarded-for": "6.6.6.6", host: "abc.execute-api.ap-south-1.amazonaws.com" },
+        body: Buffer.from('{"n":1}').toString("base64"),
+        isBase64Encoded: true,
+        requestContext: { http: { method: "POST", sourceIp: "203.0.113.9" } },
+      },
+      { port: server.address().port, agent: new http.Agent() }
+    );
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.url, "/api/data?repo=a&repo=b");
+    assert.equal(seen.headers.cookie, "rl_session=t; x=y");
+    assert.equal(seen.headers["x-forwarded-for"], "203.0.113.9", "a client can't fake its address");
+    assert.equal(seen.body, '{"n":1}');
+    assert.equal(out.statusCode, 200);
+    assert.deepEqual(out.cookies, ["a=1; Path=/", "b=2; Path=/"]);
+    assert.equal(out.headers["transfer-encoding"], undefined);
+    assert.equal(out.isBase64Encoded, true);
+    assert.deepEqual(JSON.parse(zlib.gunzipSync(Buffer.from(out.body, "base64"))), { ok: true });
+  } finally {
+    server.close();
+  }
+});
+
+test("rate limits are shared through the database when it's reachable", async () => {
+  const counts = new Map();
+  db.hitRateLimit = async (bucket, key, windowMs) => {
+    const k = `${bucket}|${key}`;
+    counts.set(k, (counts.get(k) || 0) + 1);
+    return { count: counts.get(k), resetMs: Date.now() + windowMs };
+  };
+  const realLimit = config.RATE_LIMIT_API_PER_MIN;
+  config.RATE_LIMIT_API_PER_MIN = 2;
+  try {
+    await withServer(async (base) => {
+      assert.equal((await fetch(base + "/api/config")).status, 200);
+      assert.equal((await fetch(base + "/api/config")).status, 200);
+      const third = await fetch(base + "/api/config");
+      assert.equal(third.status, 429);
+      assert.ok(Number(third.headers.get("retry-after")) > 0);
+    });
+  } finally {
+    config.RATE_LIMIT_API_PER_MIN = realLimit;
+  }
+  assert.ok([...counts.keys()].every((k) => k.startsWith("api|")));
+});
+
+test("a collection that runs out of worker time hands the rest to a new run", async () => {
+  const collector = require("../src/collector");
+  const realClient = github.installationClient;
+  const repos = ["me/c", "me/a", "me/b"].map((full_name) => ({ full_name, stargazers_count: 0 }));
+  github.installationClient = () => ({ paginate: async () => repos, json: async () => null, totalCount: async () => 0 });
+  const collected = [];
+  let marked = false;
+  Object.assign(db, {
+    upsertInstallation: async () => {},
+    replaceInstallationRepos: async () => [],
+    upsertViews: async () => {},
+    upsertClones: async () => {},
+    upsertReferrers: async () => {},
+    upsertPopularPaths: async () => {},
+    upsertStarStats: async (repo) => collected.push(repo),
+    upsertIssuePrStats: async () => {},
+    hasStarHistory: async () => true,
+    isCancelled: async () => false,
+    markInstallationCollected: async () => (marked = true),
+  });
+  const inst = { id: 5, account: { id: 1, login: "me", type: "User" }, suspended_at: null };
+  try {
+    const first = await collector.syncInstallation(inst, { shouldStop: () => collected.length >= 1 });
+    assert.deepEqual(first, { resumeFrom: 1 });
+    assert.equal(marked, false, "not finished, so not marked collected");
+    const second = await collector.syncInstallation(inst, { from: first.resumeFrom });
+    assert.deepEqual(second, {});
+    assert.equal(marked, true);
+  } finally {
+    github.installationClient = realClient;
+  }
+  assert.deepEqual(collected, ["me/a", "me/b", "me/c"], "each repo once, in a stable order");
+});
+
+test("worker tasks: collect resumes in a new task and clears 'collecting' only when done", async () => {
+  const tasks = require("../src/tasks");
+  const collector = require("../src/collector");
+  const real = collector.collectInstallationById;
+  const runs = [];
+  const cleared = [];
+  db.clearCollecting = async (id) => cleared.push(id);
+  collector.collectInstallationById = async (id, { from }) => {
+    runs.push(from);
+    return from === 0 ? { resumeFrom: 4 } : {};
+  };
+  try {
+    await tasks.run({ type: "collect", installationId: 7 });
+    assert.deepEqual(cleared, [], "still collecting: the rest runs next");
+    for (let i = 0; i < 50 && runs.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 50 && !cleared.length; i++) await new Promise((r) => setTimeout(r, 5));
+  } finally {
+    collector.collectInstallationById = real;
+  }
+  assert.deepEqual(runs, [0, 4]);
+  assert.deepEqual(cleared, [7]);
+  await assert.rejects(tasks.run({ type: "nope" }), /Unknown task/);
 });

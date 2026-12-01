@@ -1,499 +1,674 @@
-const { Pool, types } = require("pg");
+/**
+ * Storage on Amazon DynamoDB: one on-demand table, keyed pk/sk, with two indexes.
+ *
+ *   R#<repo>      V#<date>  C#<date>  W#<week>  S#<date>  I#<date>   daily traffic, weekly commits, stars, issues/PRs
+ *                 SNAP#referrers  SNAP#paths  SNAP#contributors      latest point-in-time lists
+ *                 T#I#<installation>  T#P#<login>                    who tracks this repo (decides what purge keeps)
+ *   I#<id>        META, R#<repo>                                     GitHub App installation and its repos
+ *   U#<id>        META, S#<hash>                                     signed-in user and their sessions
+ *   S#<hash>      META                                               session (expires by TTL)
+ *   P#<login>     META, R#<repo>                                     cached public lookup and its repos
+ *   J#<login>     META                                               public lookup job (progress, result)
+ *   RL#<bucket>   <window>                                           rate-limit counter (expires by TTL)
+ *   X#<id>        CANCEL                                             "delete my data" arrived mid-collection
+ *
+ * gsi1 lists items by kind (installations, profiles, running lookups); gsi2 finds installations by account.
+ * Every function keeps the shape the Postgres version had, so the server and collector didn't change.
+ */
+
+const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
+const {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  UpdateCommand,
+  DeleteCommand,
+  QueryCommand,
+  BatchWriteCommand,
+  BatchGetCommand,
+  TransactWriteCommand,
+} = require("@aws-sdk/lib-dynamodb");
 const config = require("./config");
 
-// DATE columns as plain "YYYY-MM-DD" strings; BIGINT (GitHub ids) as numbers.
-types.setTypeParser(1082, (v) => v);
-types.setTypeParser(20, (v) => Number(v));
+let doc = null;
 
-let pool = null;
-
-/**
- * TLS for remote databases. With DATABASE_SSL_CA set (e.g. Supabase's CA certificate) the server's certificate is
- * verified. Without it the connection is still encrypted but not verified, which is what most hosted Postgres
- * providers need out of the box. An explicit sslmode in DATABASE_URL always wins.
- */
-function sslOption(url, ca = config.DATABASE_SSL_CA) {
-  if (/[?&]sslmode=/.test(url)) return undefined;
-  try {
-    const host = new URL(url).hostname;
-    if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)) return undefined;
-  } catch {
-    /* fall through */
-  }
-  return ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: false };
-}
-
-function getPool() {
-  if (!pool) {
-    pool = new Pool({
-      connectionString: config.DATABASE_URL,
-      ssl: sslOption(config.DATABASE_URL),
-      max: config.PG_POOL_MAX,
-      connectionTimeoutMillis: 15000,
-      // A runaway query must not hold a connection forever.
-      statement_timeout: 30000,
+/** The DynamoDB document client (tests replace this to simulate an outage). */
+function client() {
+  if (!doc) {
+    const base = new DynamoDBClient({
+      region: config.AWS_REGION,
+      ...(config.DYNAMODB_ENDPOINT ? { endpoint: config.DYNAMODB_ENDPOINT } : {}),
+      maxAttempts: 4,
     });
-    pool.on("error", (e) => console.warn("Idle database client error:", e.message));
+    doc = DynamoDBDocumentClient.from(base, { marshallOptions: { removeUndefinedValues: true } });
   }
-  return pool;
+  return doc;
 }
 
 async function closePool() {
-  if (pool) {
-    const p = pool;
-    pool = null;
-    await p.end();
+  if (doc) {
+    doc.destroy();
+    doc = null;
   }
 }
 
-const query = (sql, params) => module.exports.getPool().query(sql, params);
-
-/** Readiness check: resolves when the database answers within `ms`. */
-function ping(ms = 3000) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Database did not answer in time")), ms);
-  });
-  return Promise.race([query("SELECT 1"), timeout]).finally(() => clearTimeout(timer));
-}
-
-async function withTransaction(fn) {
-  const client = await module.exports.getPool().connect();
-  try {
-    await client.query("BEGIN");
-    const result = await fn(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (e) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw e;
-  } finally {
-    client.release();
-  }
-}
-
-function values(rows) {
-  const params = [];
-  const groups = rows.map((row) => {
-    const ph = row.map((v) => {
-      params.push(v);
-      return `$${params.length}`;
-    });
-    return `(${ph.join(", ")})`;
-  });
-  return { clause: groups.join(", "), params };
-}
-
-async function insertMany(sqlPrefix, sqlSuffix, rows) {
-  if (!rows.length) return;
-  const { clause, params } = values(rows);
-  await query(`${sqlPrefix} VALUES ${clause} ${sqlSuffix}`, params);
-}
+const TABLE = () => config.TABLE_NAME;
+const send = (cmd) => module.exports.client().send(cmd);
+const nowIso = () => new Date().toISOString();
+const epoch = (ms) => Math.floor(ms / 1000);
 
 const TRAFFIC_TABLES = ["traffic_views", "traffic_clones", "referrers", "popular_paths"];
 const PUBLIC_TABLES = ["commit_activity", "contributors", "issue_pr_stats", "star_stats"];
 
+// Sort-key prefixes inside a repo's partition, split by whether the data is private (traffic) or public.
+const TRAFFIC_PREFIXES = ["V#", "C#", "SNAP#referrers", "SNAP#paths"];
+const PUBLIC_PREFIXES = ["W#", "S#", "I#", "SNAP#contributors"];
+
+const repoKey = (repo) => `R#${repo}`;
+const instKey = (id) => `I#${id}`;
+const userKey = (id) => `U#${id}`;
+const profileKey = (login) => `P#${login.toLowerCase()}`;
+const jobKey = (login) => `J#${login.toLowerCase()}`;
+
 // ---------------------------------------------------------------------------
-// Stats upserts (collector)
+// Low-level helpers
 // ---------------------------------------------------------------------------
 
-function upsertViews(repo, rows) {
-  return insertMany(
-    "INSERT INTO traffic_views (repo, date, total_views, unique_visitors)",
-    `ON CONFLICT (repo, date) DO UPDATE
-        SET total_views = EXCLUDED.total_views,
-            unique_visitors = EXCLUDED.unique_visitors,
-            collected_at = NOW()`,
-    rows.map((r) => [repo, r.date, r.total, r.uniques])
-  );
+/** Every item of a query, following pagination. */
+async function queryAll(input) {
+  const items = [];
+  let ExclusiveStartKey;
+  do {
+    const res = await send(new QueryCommand({ TableName: TABLE(), ...input, ExclusiveStartKey }));
+    items.push(...(res.Items || []));
+    ExclusiveStartKey = res.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return items;
 }
 
-function upsertClones(repo, rows) {
-  return insertMany(
-    "INSERT INTO traffic_clones (repo, date, total_clones, unique_cloners)",
-    `ON CONFLICT (repo, date) DO UPDATE
-        SET total_clones = EXCLUDED.total_clones,
-            unique_cloners = EXCLUDED.unique_cloners,
-            collected_at = NOW()`,
-    rows.map((r) => [repo, r.date, r.total, r.uniques])
+const queryPrefix = (pk, prefix, extra = {}) =>
+  queryAll({
+    KeyConditionExpression: "pk = :pk AND begins_with(sk, :p)",
+    ExpressionAttributeValues: { ":pk": pk, ":p": prefix },
+    ...extra,
+  });
+
+async function exists(pk, prefix) {
+  const res = await send(
+    new QueryCommand({
+      TableName: TABLE(),
+      KeyConditionExpression: "pk = :pk AND begins_with(sk, :p)",
+      ExpressionAttributeValues: { ":pk": pk, ":p": prefix },
+      Limit: 1,
+      ProjectionExpression: "pk",
+    })
   );
+  return (res.Items || []).length > 0;
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Batch puts/deletes, 25 per request, retrying whatever DynamoDB sends back unprocessed. */
+async function batchWrite(requests) {
+  for (let i = 0; i < requests.length; i += 25) {
+    let pending = { [TABLE()]: requests.slice(i, i + 25) };
+    for (let attempt = 0; pending && pending[TABLE()]?.length; attempt++) {
+      if (attempt > 8) throw new Error("DynamoDB kept refusing a batch write");
+      if (attempt) await sleep(50 * 2 ** attempt);
+      const res = await send(new BatchWriteCommand({ RequestItems: pending }));
+      pending = res.UnprocessedItems && Object.keys(res.UnprocessedItems).length ? res.UnprocessedItems : null;
+    }
+  }
+}
+
+const putAll = (items) => batchWrite(items.map((Item) => ({ PutRequest: { Item } })));
+const deleteAll = (keys) => batchWrite(keys.map(({ pk, sk }) => ({ DeleteRequest: { Key: { pk, sk } } })));
+
+/** Items by key, 100 per request (missing items are left out). */
+async function batchGet(keys) {
+  const out = [];
+  for (let i = 0; i < keys.length; i += 100) {
+    let pending = { [TABLE()]: { Keys: keys.slice(i, i + 100) } };
+    for (let attempt = 0; pending; attempt++) {
+      if (attempt > 8) throw new Error("DynamoDB kept refusing a batch read");
+      if (attempt) await sleep(50 * 2 ** attempt);
+      const res = await send(new BatchGetCommand({ RequestItems: pending }));
+      out.push(...((res.Responses && res.Responses[TABLE()]) || []));
+      pending = res.UnprocessedKeys && Object.keys(res.UnprocessedKeys).length ? res.UnprocessedKeys : null;
+    }
+  }
+  return out;
+}
+
+/** Run `fn` over `items` with at most `limit` at once; results keep the input order. */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+const isConditionFailure = (e) => e && (e.name === "ConditionalCheckFailedException" || e.name === "TransactionCanceledException");
 
 /**
- * Referrers, popular paths and contributors are point-in-time lists. Replace the repo's previous list so
- * entries that dropped out don't linger and the tables don't grow on every collection.
+ * An UpdateItem with every attribute name behind a placeholder (DynamoDB reserves hundreds of words, such as
+ * name, state, total and ttl). spec: { set, setIfMissing, add, remove }; `condition` may use the same #names via
+ * `names` and :values via `values`.
  */
-function replaceSnapshot(table, columns, repo, rows) {
-  return withTransaction(async (c) => {
-    await c.query(`DELETE FROM ${table} WHERE repo = $1`, [repo]);
-    if (!rows.length) return;
-    const { clause, params } = values(rows);
-    await c.query(`INSERT INTO ${table} (${columns.join(", ")}) VALUES ${clause}`, params);
-  });
-}
-
-function upsertReferrers(repo, rows) {
-  return replaceSnapshot(
-    "referrers",
-    ["repo", "referrer", "total_count", "unique_count"],
-    repo,
-    rows.map((r) => [repo, r.referrer, r.total, r.uniques])
+function update(Key, { set = {}, setIfMissing = {}, add = {}, remove = [] }, { condition, names = {}, values = {}, returnNew = false } = {}) {
+  const ExpressionAttributeNames = { ...names };
+  const ExpressionAttributeValues = { ...values };
+  let i = 0;
+  const ref = (attr, value) => {
+    const k = i++;
+    ExpressionAttributeNames[`#u${k}`] = attr;
+    if (value !== undefined) ExpressionAttributeValues[`:u${k}`] = value;
+    return [`#u${k}`, `:u${k}`];
+  };
+  const sets = [
+    ...Object.entries(set).map(([a, v]) => {
+      const [n, val] = ref(a, v);
+      return `${n} = ${val}`;
+    }),
+    ...Object.entries(setIfMissing).map(([a, v]) => {
+      const [n, val] = ref(a, v);
+      return `${n} = if_not_exists(${n}, ${val})`;
+    }),
+  ];
+  const adds = Object.entries(add).map(([a, v]) => ref(a, v).join(" "));
+  const removes = remove.map((a) => ref(a)[0]);
+  const UpdateExpression = [
+    sets.length && `SET ${sets.join(", ")}`,
+    adds.length && `ADD ${adds.join(", ")}`,
+    removes.length && `REMOVE ${removes.join(", ")}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return send(
+    new UpdateCommand({
+      TableName: TABLE(),
+      Key,
+      UpdateExpression,
+      ExpressionAttributeNames,
+      ...(Object.keys(ExpressionAttributeValues).length ? { ExpressionAttributeValues } : {}),
+      ...(condition ? { ConditionExpression: condition } : {}),
+      ...(returnNew ? { ReturnValues: "UPDATED_NEW" } : {}),
+    })
   );
 }
 
-function upsertPopularPaths(repo, rows) {
-  return replaceSnapshot(
-    "popular_paths",
-    ["repo", "path", "total_count", "unique_count"],
-    repo,
-    rows.map((r) => [repo, r.path, r.total, r.uniques])
-  );
-}
-
-function upsertCommitActivity(repo, rows) {
-  return insertMany(
-    "INSERT INTO commit_activity (repo, week_start, total_commits, additions, deletions)",
-    `ON CONFLICT (repo, week_start) DO UPDATE
-        SET total_commits = EXCLUDED.total_commits,
-            additions = EXCLUDED.additions,
-            deletions = EXCLUDED.deletions`,
-    rows.map((r) => [repo, r.week_start, r.total, r.additions, r.deletions])
-  );
-}
-
-function upsertContributors(repo, rows) {
-  return replaceSnapshot(
-    "contributors",
-    ["repo", "author", "total_commits"],
-    repo,
-    rows.map((r) => [repo, r.author, r.total])
-  );
-}
-
-function upsertStarStats(repo, snapshotDate, stars) {
-  return query(
-    `INSERT INTO star_stats (repo, snapshot_date, stars)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (repo, snapshot_date) DO UPDATE SET stars = EXCLUDED.stars`,
-    [repo, snapshotDate, stars]
-  );
-}
-
-/** Reconstructed history never overwrites a real snapshot. rows: [{date, stars}] */
-function insertStarHistory(repo, rows) {
-  return insertMany(
-    "INSERT INTO star_stats (repo, snapshot_date, stars)",
-    "ON CONFLICT (repo, snapshot_date) DO NOTHING",
-    rows.map((r) => [repo, r.date, r.stars])
-  );
-}
-
-async function hasStarHistory(repo) {
-  const { rows } = await query("SELECT EXISTS (SELECT 1 FROM star_stats WHERE repo = $1) AS has", [repo]);
-  return rows[0].has;
-}
-
-function upsertIssuePrStats(repo, snapshotDate, openIssues, closedIssues, openPrs, mergedPrs) {
-  return query(
-    `INSERT INTO issue_pr_stats
-         (repo, snapshot_date, open_issues, closed_issues, open_prs, merged_prs)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (repo, snapshot_date) DO UPDATE
-         SET open_issues = EXCLUDED.open_issues,
-             closed_issues = EXCLUDED.closed_issues,
-             open_prs = EXCLUDED.open_prs,
-             merged_prs = EXCLUDED.merged_prs`,
-    [repo, snapshotDate, openIssues, closedIssues, openPrs, mergedPrs]
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Stats queries (dashboard) — return [] on failure
-// ---------------------------------------------------------------------------
-
-async function fetchAll(sql, params) {
+/** update() that does nothing when the item is gone (or `condition` fails). Returns { rowCount } like pg did. */
+async function updateExisting(Key, spec, { condition, names, values } = {}) {
   try {
-    const res = await query(sql, params);
-    return res.rows;
+    await update(Key, spec, { condition: `attribute_exists(pk)${condition ? ` AND (${condition})` : ""}`, names, values });
+    return { rowCount: 1 };
+  } catch (e) {
+    if (isConditionFailure(e)) return { rowCount: 0 };
+    throw e;
+  }
+}
+
+/** Dashboard reads: an outage shows empty charts instead of an error page. */
+async function orEmpty(fn) {
+  try {
+    return await fn();
   } catch (e) {
     console.warn("Database query failed:", e.message);
     return [];
   }
 }
 
-const getViews = (repos, start, end) =>
-  fetchAll(
-    `SELECT repo, date, total_views, unique_visitors FROM traffic_views
-     WHERE repo = ANY($1) AND date BETWEEN $2 AND $3 ORDER BY date`,
-    [repos, start, end]
+/** Readiness check: resolves when the database answers within `ms`. */
+async function ping(ms = 3000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Database did not answer in time")), ms);
+  });
+  try {
+    await Promise.race([send(new GetCommand({ TableName: TABLE(), Key: { pk: "PING", sk: "PING" } })), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stats writes (collector)
+// ---------------------------------------------------------------------------
+
+const daily = (prefix, a, b) => (repo, rows) =>
+  putAll(rows.map((r) => ({ pk: repoKey(repo), sk: `${prefix}${r.date}`, [a]: r.total, [b]: r.uniques })));
+
+const upsertViews = daily("V#", "total_views", "unique_visitors");
+const upsertClones = daily("C#", "total_clones", "unique_cloners");
+
+/** Referrers, popular paths and contributors are point-in-time lists: each collection replaces the last. */
+const snapshot = (name, map) => (repo, rows) =>
+  send(new PutCommand({ TableName: TABLE(), Item: { pk: repoKey(repo), sk: `SNAP#${name}`, rows: rows.map(map), collected_at: nowIso() } }));
+
+const upsertReferrers = snapshot("referrers", (r) => ({ referrer: r.referrer, total_count: r.total, unique_count: r.uniques }));
+const upsertPopularPaths = snapshot("paths", (r) => ({ path: r.path, total_count: r.total, unique_count: r.uniques }));
+const upsertContributors = snapshot("contributors", (r) => ({ author: r.author, total_commits: r.total }));
+
+const upsertCommitActivity = (repo, rows) =>
+  putAll(
+    rows.map((r) => ({
+      pk: repoKey(repo),
+      sk: `W#${r.week_start}`,
+      total_commits: r.total,
+      additions: r.additions,
+      deletions: r.deletions,
+    }))
   );
 
-const getClones = (repos, start, end) =>
-  fetchAll(
-    `SELECT repo, date, total_clones, unique_cloners FROM traffic_clones
-     WHERE repo = ANY($1) AND date BETWEEN $2 AND $3 ORDER BY date`,
-    [repos, start, end]
+const upsertStarStats = (repo, snapshotDate, stars) =>
+  send(new PutCommand({ TableName: TABLE(), Item: { pk: repoKey(repo), sk: `S#${snapshotDate}`, stars } }));
+
+/** Reconstructed history, written only when a repo has no star data yet (see collect-repo). rows: [{date, stars}] */
+const insertStarHistory = (repo, rows) => putAll(rows.map((r) => ({ pk: repoKey(repo), sk: `S#${r.date}`, stars: r.stars })));
+
+const hasStarHistory = (repo) => exists(repoKey(repo), "S#");
+
+const upsertIssuePrStats = (repo, snapshotDate, openIssues, closedIssues, openPrs, mergedPrs) =>
+  send(
+    new PutCommand({
+      TableName: TABLE(),
+      Item: {
+        pk: repoKey(repo),
+        sk: `I#${snapshotDate}`,
+        open_issues: openIssues,
+        closed_issues: closedIssues,
+        open_prs: openPrs,
+        merged_prs: mergedPrs,
+      },
+    })
   );
 
-const getCommitActivity = (repos, start, end) =>
-  fetchAll(
-    `SELECT repo, week_start, total_commits, additions, deletions FROM commit_activity
-     WHERE repo = ANY($1) AND week_start BETWEEN $2 AND $3 ORDER BY week_start`,
-    [repos, start, end]
-  );
+// ---------------------------------------------------------------------------
+// Stats reads (dashboard): return [] on failure
+// ---------------------------------------------------------------------------
 
-const getStarStats = (repos, start, end) =>
-  fetchAll(
-    `SELECT repo, snapshot_date, stars FROM star_stats
-     WHERE repo = ANY($1) AND snapshot_date BETWEEN $2 AND $3 ORDER BY snapshot_date`,
-    [repos, start, end]
-  );
+const PARALLEL_READS = 16;
 
-const getIssuePrStats = (repos, start, end) =>
-  fetchAll(
-    `SELECT repo, snapshot_date, open_issues, closed_issues, open_prs, merged_prs FROM issue_pr_stats
-     WHERE repo = ANY($1) AND snapshot_date BETWEEN $2 AND $3 ORDER BY snapshot_date`,
-    [repos, start, end]
-  );
+/** Rows of one kind for each repo between two dates, ordered by date like the SQL version. */
+function rangeRows(prefix, dateCol, cols) {
+  return (repos, start, end) =>
+    orEmpty(async () => {
+      const perRepo = await mapLimit(repos, PARALLEL_READS, (repo) =>
+        queryAll({
+          KeyConditionExpression: "pk = :pk AND sk BETWEEN :a AND :b",
+          ExpressionAttributeValues: { ":pk": repoKey(repo), ":a": `${prefix}${start}`, ":b": `${prefix}${end}` },
+        }).then((items) =>
+          items.map((it) => {
+            const row = { repo, [dateCol]: it.sk.slice(prefix.length) };
+            for (const c of cols) row[c] = it[c] ?? null;
+            return row;
+          })
+        )
+      );
+      return perRepo.flat().sort((x, y) => (x[dateCol] < y[dateCol] ? -1 : x[dateCol] > y[dateCol] ? 1 : 0));
+    });
+}
 
-/**
- * Rows from each repo's most recent collection only. Older versions appended a new list on every run,
- * so this also hides entries that have since dropped out.
- */
-const latestSnapshot = (table, key, cols) =>
-  // collected_at only orders the rows; leaving it out of the result saves parsing a timestamp per row.
-  `SELECT DISTINCT ON (t.repo, t.${key}) t.repo, t.${key}, ${cols.map((c) => `t.${c}`).join(", ")}
-   FROM ${table} t
-   WHERE t.repo = ANY($1)
-     AND t.collected_at >= (SELECT MAX(x.collected_at) FROM ${table} x WHERE x.repo = t.repo) - INTERVAL '1 minute'
-   ORDER BY t.repo, t.${key}, t.collected_at DESC`;
+const getViews = rangeRows("V#", "date", ["total_views", "unique_visitors"]);
+const getClones = rangeRows("C#", "date", ["total_clones", "unique_cloners"]);
+const getCommitActivity = rangeRows("W#", "week_start", ["total_commits", "additions", "deletions"]);
+const getStarStats = rangeRows("S#", "snapshot_date", ["stars"]);
+const getIssuePrStats = rangeRows("I#", "snapshot_date", ["open_issues", "closed_issues", "open_prs", "merged_prs"]);
 
-const getReferrers = (repos) => fetchAll(latestSnapshot("referrers", "referrer", ["total_count", "unique_count"]), [repos]);
-const getPopularPaths = (repos) => fetchAll(latestSnapshot("popular_paths", "path", ["total_count", "unique_count"]), [repos]);
-const getContributors = (repos) => fetchAll(latestSnapshot("contributors", "author", ["total_commits"]), [repos]);
+/** Each repo's latest list, flattened to rows and ordered by repo then key (as SQL's DISTINCT ON did). */
+function snapshotRows(name, key) {
+  return (repos) =>
+    orEmpty(async () => {
+      if (!repos.length) return [];
+      const items = await batchGet(repos.map((repo) => ({ pk: repoKey(repo), sk: `SNAP#${name}` })));
+      const rows = [];
+      for (const it of items) {
+        const repo = it.pk.slice(2);
+        const seen = new Set();
+        for (const r of it.rows || []) {
+          if (seen.has(r[key])) continue;
+          seen.add(r[key]);
+          rows.push({ repo, ...r });
+        }
+      }
+      return rows.sort((a, b) => (a.repo === b.repo ? String(a[key]).localeCompare(String(b[key])) : a.repo < b.repo ? -1 : 1));
+    });
+}
+
+const getReferrers = snapshotRows("referrers", "referrer");
+const getPopularPaths = snapshotRows("paths", "path");
+const getContributors = snapshotRows("contributors", "author");
 
 // ---------------------------------------------------------------------------
 // Users & sessions
 // ---------------------------------------------------------------------------
 
 function upsertUser({ id, login, avatar_url }) {
-  return query(
-    `INSERT INTO users (id, login, avatar_url) VALUES ($1, $2, $3)
-     ON CONFLICT (id) DO UPDATE SET login = EXCLUDED.login, avatar_url = EXCLUDED.avatar_url, last_login_at = NOW()`,
-    [id, login, avatar_url]
-  );
+  const now = nowIso();
+  return update({ pk: userKey(id), sk: "META" }, { set: { id, login, avatar_url: avatar_url ?? null, last_login_at: now }, setIfMissing: { created_at: now } });
 }
 
 function createSession(userId, tokenHash, expiresAt) {
-  return query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)", [
-    tokenHash,
-    userId,
-    expiresAt,
-  ]);
+  const ms = new Date(expiresAt).getTime();
+  const ttl = epoch(ms);
+  return send(
+    new TransactWriteCommand({
+      TransactItems: [
+        { Put: { TableName: TABLE(), Item: { pk: `S#${tokenHash}`, sk: "META", user_id: userId, expires_at: ms, ttl } } },
+        { Put: { TableName: TABLE(), Item: { pk: userKey(userId), sk: `S#${tokenHash}`, ttl } } },
+      ],
+    })
+  );
 }
 
 /** Throws on database errors so callers can tell "signed out" from "database down". */
 async function getSessionUser(tokenHash) {
-  const { rows } = await query(
-    `SELECT u.id, u.login, u.avatar_url FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.expires_at > NOW()`,
-    [tokenHash]
-  );
-  return rows[0] || null;
+  const s = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: `S#${tokenHash}`, sk: "META" } }))).Item;
+  // TTL deletion can lag by a day or two, so expiry is checked here too.
+  if (!s || s.expires_at <= Date.now()) return null;
+  const u = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: userKey(s.user_id), sk: "META" } }))).Item;
+  return u ? { id: u.id, login: u.login, avatar_url: u.avatar_url ?? null } : null;
 }
 
-const deleteSession = (tokenHash) => query("DELETE FROM sessions WHERE token_hash = $1", [tokenHash]);
-const deleteExpiredSessions = () => query("DELETE FROM sessions WHERE expires_at <= NOW()");
-const deleteUser = (userId) => query("DELETE FROM users WHERE id = $1", [userId]);
+async function deleteSession(tokenHash) {
+  const s = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: `S#${tokenHash}`, sk: "META" } }))).Item;
+  const keys = [{ pk: `S#${tokenHash}`, sk: "META" }];
+  if (s) keys.push({ pk: userKey(s.user_id), sk: `S#${tokenHash}` });
+  await deleteAll(keys);
+}
+
+/** Expired sessions are removed by the table's TTL; nothing to do here. */
+const deleteExpiredSessions = async () => {};
+
+/** Delete a user and all their sessions. */
+async function deleteUser(userId) {
+  const items = await queryAll({ KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": userKey(userId) } });
+  const keys = items.map(({ pk, sk }) => ({ pk, sk }));
+  for (const it of items) if (it.sk.startsWith("S#")) keys.push({ pk: it.sk, sk: "META" });
+  await deleteAll(keys);
+}
 
 // ---------------------------------------------------------------------------
 // GitHub App installations
 // ---------------------------------------------------------------------------
 
 function upsertInstallation({ id, account_id, account_login, account_type, suspended }) {
-  return query(
-    `INSERT INTO installations (id, account_id, account_login, account_type, suspended)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (id) DO UPDATE SET account_login = EXCLUDED.account_login,
-       account_type = EXCLUDED.account_type, suspended = EXCLUDED.suspended`,
-    [id, account_id, account_login, account_type, suspended]
+  return update(
+    { pk: instKey(id), sk: "META" },
+    {
+      set: {
+        id,
+        account_id,
+        account_login,
+        account_type,
+        suspended: !!suspended,
+        gsi1pk: "INST",
+        gsi1sk: String(id),
+        gsi2pk: `A#${account_id}`,
+        gsi2sk: String(id),
+      },
+      setIfMissing: { created_at: nowIso() },
+    }
   );
 }
 
+const installationRow = (it) => ({
+  id: it.id,
+  account_id: it.account_id,
+  account_login: it.account_login,
+  account_type: it.account_type,
+  suspended: !!it.suspended,
+  last_collected_at: it.last_collected_at || null,
+  collecting_since: it.collecting_since || null,
+});
+
+/** One installation, read consistently (right after a write). */
+async function getInstallation(id) {
+  const it = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: instKey(id), sk: "META" }, ConsistentRead: true }))).Item;
+  return it ? installationRow(it) : null;
+}
+
+const allInstallations = () =>
+  queryAll({ IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :k", ExpressionAttributeValues: { ":k": "INST" } });
+
 async function listInstallationIds() {
-  const { rows } = await query("SELECT id FROM installations");
-  return rows.map((r) => r.id);
+  return (await allInstallations()).map((it) => it.id);
 }
 
 /** installation id -> when it was last collected (ms since epoch; 0 if never). */
 async function installationCollectedTimes() {
-  const { rows } = await query("SELECT id, last_collected_at FROM installations");
-  return new Map(rows.map((r) => [r.id, r.last_collected_at ? new Date(r.last_collected_at).getTime() : 0]));
+  return new Map((await allInstallations()).map((it) => [it.id, it.last_collected_at ? new Date(it.last_collected_at).getTime() : 0]));
+}
+
+async function countRepos(installationId) {
+  let n = 0;
+  let ExclusiveStartKey;
+  do {
+    const res = await send(
+      new QueryCommand({
+        TableName: TABLE(),
+        KeyConditionExpression: "pk = :pk AND begins_with(sk, :p)",
+        ExpressionAttributeValues: { ":pk": instKey(installationId), ":p": "R#" },
+        Select: "COUNT",
+        ExclusiveStartKey,
+      })
+    );
+    n += res.Count || 0;
+    ExclusiveStartKey = res.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return n;
+}
+
+async function userInstallations(userId) {
+  const items = await queryAll({
+    IndexName: "gsi2",
+    KeyConditionExpression: "gsi2pk = :k",
+    ExpressionAttributeValues: { ":k": `A#${userId}` },
+  });
+  return items.map(installationRow).sort((a, b) => a.id - b.id);
 }
 
 async function installationsForUser(userId) {
-  const { rows } = await query(
-    `SELECT i.id, i.account_id, i.account_login, i.account_type, i.suspended, i.last_collected_at,
-            (SELECT COUNT(*)::int FROM installation_repos r WHERE r.installation_id = i.id) AS repo_count
-     FROM installations i WHERE i.account_id = $1 ORDER BY i.id`,
-    [userId]
-  );
+  const rows = await userInstallations(userId);
+  await mapLimit(rows, PARALLEL_READS, async (r) => (r.repo_count = await countRepos(r.id)));
   return rows;
 }
 
+const installationRepoItems = (installationId) => queryPrefix(instKey(installationId), "R#");
+
 /** Replace an installation's repo list; returns repos that were removed. */
-function replaceInstallationRepos(installationId, repos) {
-  return withTransaction(async (c) => {
-    const { rows } = await c.query("SELECT repo FROM installation_repos WHERE installation_id = $1", [
-      installationId,
-    ]);
-    const next = new Set(repos.map((r) => r.repo));
-    const removed = rows.map((r) => r.repo).filter((r) => !next.has(r));
-    await c.query("DELETE FROM installation_repos WHERE installation_id = $1", [installationId]);
-    if (repos.length) {
-      const { clause, params } = values(repos.map((r) => [installationId, r.repo, !!r.private]));
-      // ON CONFLICT: a scheduled run and a "Collect now" can overlap without failing each other.
-      await c.query(
-        `INSERT INTO installation_repos (installation_id, repo, private) VALUES ${clause}
-         ON CONFLICT (installation_id, repo) DO UPDATE SET private = EXCLUDED.private`,
-        params
-      );
-    }
-    return removed;
-  });
+async function replaceInstallationRepos(installationId, repos) {
+  const current = (await installationRepoItems(installationId)).map((it) => it.repo);
+  const next = new Set(repos.map((r) => r.repo));
+  const removed = current.filter((r) => !next.has(r));
+  await deleteAll(
+    removed.flatMap((repo) => [
+      { pk: instKey(installationId), sk: `R#${repo}` },
+      { pk: repoKey(repo), sk: `T#I#${installationId}` },
+    ])
+  );
+  // Plain puts: a scheduled run and a "Collect now" can overlap without failing each other.
+  await putAll(
+    repos.flatMap((r) => [
+      { pk: instKey(installationId), sk: `R#${r.repo}`, repo: r.repo, private: !!r.private },
+      { pk: repoKey(r.repo), sk: `T#I#${installationId}`, private: !!r.private },
+    ])
+  );
+  return removed;
 }
 
 /** Delete an installation; returns the repos it covered. */
-function deleteInstallation(installationId) {
-  return withTransaction(async (c) => {
-    const { rows } = await c.query("SELECT repo FROM installation_repos WHERE installation_id = $1", [
-      installationId,
-    ]);
-    await c.query("DELETE FROM installations WHERE id = $1", [installationId]);
-    return rows.map((r) => r.repo);
-  });
+async function deleteInstallation(installationId) {
+  const items = await queryAll({ KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": instKey(installationId) } });
+  const repos = items.filter((it) => it.sk.startsWith("R#")).map((it) => it.repo);
+  await deleteAll([
+    ...items.map(({ pk, sk }) => ({ pk, sk })),
+    ...repos.map((repo) => ({ pk: repoKey(repo), sk: `T#I#${installationId}` })),
+  ]);
+  return repos;
 }
 
-const markInstallationCollected = (installationId) =>
-  query("UPDATE installations SET last_collected_at = NOW() WHERE id = $1", [installationId]);
+// Installations may be deleted mid-collection: never re-create one by updating it.
+const markInstallationCollected = (id) => updateExisting({ pk: instKey(id), sk: "META" }, { set: { last_collected_at: nowIso() } });
+const markCollecting = (id) => updateExisting({ pk: instKey(id), sk: "META" }, { set: { collecting_since: nowIso() } });
+const clearCollecting = (id) => updateExisting({ pk: instKey(id), sk: "META" }, { remove: ["collecting_since"] });
+
+/** "Delete my data" arrived while a collection runs: the collector checks this between repos. */
+const markCancelled = (id) =>
+  send(new PutCommand({ TableName: TABLE(), Item: { pk: `X#${id}`, sk: "CANCEL", ttl: epoch(Date.now() + 2 * 3600 * 1000) } }));
+const isCancelled = async (id) =>
+  !!(await send(new GetCommand({ TableName: TABLE(), Key: { pk: `X#${id}`, sk: "CANCEL" }, ConsistentRead: true }))).Item;
+const clearCancelled = (id) => send(new DeleteCommand({ TableName: TABLE(), Key: { pk: `X#${id}`, sk: "CANCEL" } }));
 
 /**
  * Remove stored stats for repos nobody tracks any more.
  * Traffic is private: deleted once no installation covers the repo.
  * Public stats are kept while a public lookup still lists the repo.
  */
-function purgeRepos(repos) {
-  if (!repos.length) return Promise.resolve();
-  return withTransaction(async (c) => {
-    const { rows: untracked } = await c.query(
-      `SELECT r FROM unnest($1::text[]) AS r
-       WHERE NOT EXISTS (SELECT 1 FROM installation_repos ir WHERE ir.repo = r)`,
-      [repos]
-    );
-    const noTraffic = untracked.map((x) => x.r);
-    if (!noTraffic.length) return;
-    for (const t of TRAFFIC_TABLES) await c.query(`DELETE FROM ${t} WHERE repo = ANY($1)`, [noTraffic]);
-
-    const { rows: unlisted } = await c.query(
-      `SELECT r FROM unnest($1::text[]) AS r
-       WHERE NOT EXISTS (SELECT 1 FROM profile_repos pr WHERE pr.repo = r)`,
-      [noTraffic]
-    );
-    const gone = unlisted.map((x) => x.r);
-    if (gone.length) {
-      for (const t of PUBLIC_TABLES) await c.query(`DELETE FROM ${t} WHERE repo = ANY($1)`, [gone]);
-    }
+async function purgeRepos(repos) {
+  if (!repos.length) return;
+  await mapLimit([...new Set(repos)], 4, async (repo) => {
+    const items = await queryAll({
+      KeyConditionExpression: "pk = :pk",
+      ExpressionAttributeValues: { ":pk": repoKey(repo) },
+      ConsistentRead: true,
+      ProjectionExpression: "pk, sk",
+    });
+    if (items.some((it) => it.sk.startsWith("T#I#"))) return;
+    const listed = items.some((it) => it.sk.startsWith("T#P#"));
+    const prefixes = listed ? TRAFFIC_PREFIXES : [...TRAFFIC_PREFIXES, ...PUBLIC_PREFIXES];
+    await deleteAll(items.filter((it) => prefixes.some((p) => it.sk.startsWith(p))));
   });
 }
 
-const VISIBLE_REPOS_SQL = `
-  SELECT DISTINCT r.repo FROM installation_repos r
-  JOIN installations i ON i.id = r.installation_id
-  WHERE i.account_id = $1 AND NOT i.suspended`;
-
-async function visibleReposForUser(userId) {
-  const rows = await fetchAll(`${VISIBLE_REPOS_SQL} ORDER BY repo`, [userId]);
-  return rows.map((r) => r.repo);
+async function visibleRepos(userId) {
+  const installs = (await userInstallations(userId)).filter((i) => !i.suspended);
+  const lists = await mapLimit(installs, PARALLEL_READS, (i) => installationRepoItems(i.id));
+  return [...new Set(lists.flat().map((it) => it.repo))].sort();
 }
 
+const visibleReposForUser = (userId) => orEmpty(() => visibleRepos(userId));
+
 async function hasDataForUser(userId) {
-  const rows = await fetchAll(
-    `SELECT EXISTS (SELECT 1 FROM star_stats WHERE repo IN (${VISIBLE_REPOS_SQL})) AS has`,
-    [userId]
-  );
-  return !!(rows[0] && rows[0].has);
+  try {
+    const repos = await visibleRepos(userId);
+    for (let i = 0; i < repos.length; i += PARALLEL_READS) {
+      const found = await Promise.all(repos.slice(i, i + PARALLEL_READS).map(hasStarHistory));
+      if (found.some(Boolean)) return true;
+    }
+    return false;
+  } catch (e) {
+    console.warn("Database query failed:", e.message);
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Public profiles (username lookups)
 // ---------------------------------------------------------------------------
 
+const PROFILE_FIELDS = ["login", "github_id", "display_login", "name", "avatar_url", "html_url", "account_type", "public_repos", "fetched_at", "last_viewed_at"];
+
+function profileRow(it) {
+  const row = {};
+  for (const f of PROFILE_FIELDS) row[f] = it[f] ?? null;
+  return row;
+}
+
 async function getProfile(login) {
-  const { rows } = await query("SELECT * FROM profiles WHERE login = $1", [login.toLowerCase()]);
-  return rows[0] || null;
+  const it = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: profileKey(login), sk: "META" } }))).Item;
+  return it ? profileRow(it) : null;
 }
 
 /** Save a profile and its public repo list; returns repos no longer listed. */
-function replaceProfile(profile, repos) {
+async function replaceProfile(profile, repos) {
   const key = profile.login.toLowerCase();
-  return withTransaction(async (c) => {
-    await c.query(
-      `INSERT INTO profiles (login, github_id, display_login, name, avatar_url, html_url, account_type, public_repos)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (login) DO UPDATE SET github_id = EXCLUDED.github_id, display_login = EXCLUDED.display_login,
-         name = EXCLUDED.name, avatar_url = EXCLUDED.avatar_url, html_url = EXCLUDED.html_url,
-         account_type = EXCLUDED.account_type, public_repos = EXCLUDED.public_repos`,
-      [key, profile.id, profile.login, profile.name, profile.avatar_url, profile.html_url, profile.type, profile.public_repos]
-    );
-    const { rows } = await c.query("SELECT repo FROM profile_repos WHERE login = $1", [key]);
-    const next = new Set(repos.map((r) => r.full_name));
-    const removed = rows.map((r) => r.repo).filter((r) => !next.has(r));
-    await c.query("DELETE FROM profile_repos WHERE login = $1", [key]);
-    if (repos.length) {
-      const { clause, params } = values(
-        repos.map((r) => [key, r.full_name, r.description, r.stargazers_count, r.pushed_at])
-      );
-      await c.query(
-        `INSERT INTO profile_repos (login, repo, description, stars, pushed_at) VALUES ${clause}
-         ON CONFLICT (login, repo) DO UPDATE SET description = EXCLUDED.description, stars = EXCLUDED.stars,
-           pushed_at = EXCLUDED.pushed_at`,
-        params
-      );
+  await update(
+    { pk: profileKey(key), sk: "META" },
+    {
+      set: {
+        login: key,
+        github_id: profile.id ?? null,
+        display_login: profile.login,
+        name: profile.name ?? null,
+        avatar_url: profile.avatar_url ?? null,
+        html_url: profile.html_url ?? null,
+        account_type: profile.type ?? null,
+        public_repos: profile.public_repos ?? null,
+        gsi1pk: "PROFILE",
+        gsi1sk: key,
+      },
     }
-    return removed;
-  });
+  );
+  const current = (await queryPrefix(profileKey(key), "R#")).map((it) => it.repo);
+  const next = new Set(repos.map((r) => r.full_name));
+  const removed = current.filter((r) => !next.has(r));
+  await deleteAll(
+    removed.flatMap((repo) => [
+      { pk: profileKey(key), sk: `R#${repo}` },
+      { pk: repoKey(repo), sk: `T#P#${key}` },
+    ])
+  );
+  await putAll(
+    repos.flatMap((r) => [
+      {
+        pk: profileKey(key),
+        sk: `R#${r.full_name}`,
+        repo: r.full_name,
+        description: r.description ?? null,
+        stars: r.stargazers_count ?? null,
+        pushed_at: r.pushed_at ?? null,
+      },
+      { pk: repoKey(r.full_name), sk: `T#P#${key}` },
+    ])
+  );
+  return removed;
 }
 
-const markProfileFetched = (login) =>
-  query("UPDATE profiles SET fetched_at = NOW() WHERE login = $1", [login.toLowerCase()]);
+const markProfileFetched = (login) => updateExisting({ pk: profileKey(login), sk: "META" }, { set: { fetched_at: nowIso() } });
 
 /** Record a view. At most one write per profile per hour, so busy profiles don't cost a write per page view. */
 const touchProfile = (login) =>
-  query(
-    `UPDATE profiles SET last_viewed_at = NOW()
-     WHERE login = $1 AND (last_viewed_at IS NULL OR last_viewed_at < NOW() - INTERVAL '1 hour')`,
-    [login.toLowerCase()]
+  updateExisting(
+    { pk: profileKey(login), sk: "META" },
+    { set: { last_viewed_at: nowIso() } },
+    {
+      condition: "attribute_not_exists(#lv) OR #lv < :hourAgo",
+      names: { "#lv": "last_viewed_at" },
+      values: { ":hourAgo": new Date(Date.now() - 3600 * 1000).toISOString() },
+    }
   );
 
-async function profileRepos(login) {
-  return fetchAll(
-    // Never show a repo its owner's installation reports as private (e.g. made private after it was cached).
-    `SELECT pr.repo, pr.description, pr.stars, pr.pushed_at FROM profile_repos pr
-     WHERE pr.login = $1
-       AND NOT EXISTS (SELECT 1 FROM installation_repos ir WHERE ir.repo = pr.repo AND ir.private)
-     ORDER BY pr.repo`,
-    [login.toLowerCase()]
-  );
+/** Never show a repo its owner's installation reports as private (e.g. made private after it was cached). */
+async function isPrivateSomewhere(repo) {
+  const items = await queryPrefix(repoKey(repo), "T#I#");
+  return items.some((it) => it.private);
+}
+
+function profileRepos(login) {
+  return orEmpty(async () => {
+    const items = await queryPrefix(profileKey(login), "R#");
+    const hidden = await mapLimit(items, PARALLEL_READS, (it) => isPrivateSomewhere(it.repo));
+    return items
+      .filter((_, i) => !hidden[i])
+      .map((it) => ({ repo: it.repo, description: it.description ?? null, stars: it.stars ?? null, pushed_at: it.pushed_at ?? null }))
+      .sort((a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0));
+  });
 }
 
 /** Delete a cached profile; returns its repos. */
-function deleteProfile(login) {
+async function deleteProfile(login) {
   const key = login.toLowerCase();
-  return withTransaction(async (c) => {
-    const { rows } = await c.query("SELECT repo FROM profile_repos WHERE login = $1", [key]);
-    await c.query("DELETE FROM profiles WHERE login = $1", [key]);
-    return rows.map((r) => r.repo);
-  });
+  const items = await queryAll({ KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": profileKey(key) } });
+  const repos = items.filter((it) => it.sk.startsWith("R#")).map((it) => it.repo);
+  await deleteAll([...items.map(({ pk, sk }) => ({ pk, sk })), ...repos.map((repo) => ({ pk: repoKey(repo), sk: `T#P#${key}` }))]);
+  return repos;
 }
 
 /**
@@ -504,26 +679,115 @@ function deleteProfile(login) {
  * Returns how many profiles were deleted.
  */
 async function pruneProfiles(days, skip = [], max = null) {
-  const { rows } = await query(
-    `SELECT login FROM profiles
-     WHERE NOT (login = ANY($2::text[]))
-       AND (COALESCE(last_viewed_at, fetched_at) < NOW() - make_interval(days => $1::int)
-            OR (last_viewed_at IS NULL AND fetched_at IS NULL)
-            OR login IN (SELECT login FROM profiles
-                         ORDER BY COALESCE(last_viewed_at, fetched_at) DESC NULLS LAST, login
-                         OFFSET $3::int))`,
-    [days, skip.map((s) => s.toLowerCase()), max ?? 2147483647]
+  const items = await queryAll({ IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :k", ExpressionAttributeValues: { ":k": "PROFILE" } });
+  const skipped = new Set(skip.map((s) => s.toLowerCase()));
+  const cutoff = Date.now() - days * 86400 * 1000;
+  const seen = (it) => it.last_viewed_at || it.fetched_at || null;
+  // Most recently opened first, never-opened last (like ORDER BY ... DESC NULLS LAST, login).
+  const ranked = [...items].sort((a, b) => {
+    const x = seen(a);
+    const y = seen(b);
+    if (x !== y) return !x ? 1 : !y ? -1 : x < y ? 1 : -1;
+    return a.login < b.login ? -1 : 1;
+  });
+  const limit = max ?? Infinity;
+  const doomed = ranked.filter((it, i) => {
+    if (skipped.has(it.login)) return false;
+    const when = seen(it);
+    return !when || new Date(when).getTime() < cutoff || i >= limit;
+  });
+  for (const it of doomed) await purgeRepos(await deleteProfile(it.login));
+  return doomed.length;
+}
+
+// ---------------------------------------------------------------------------
+// Public lookup jobs (progress shared between the web and worker functions)
+// ---------------------------------------------------------------------------
+
+function jobRow(it) {
+  return {
+    state: it.state,
+    done: it.done || 0,
+    total: it.total || 0,
+    message: it.message || "",
+    startedAt: it.started_at || 0,
+    finishedAt: it.finished_at || 0,
+  };
+}
+
+async function getJob(login) {
+  const it = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: jobKey(login), sk: "META" }, ConsistentRead: true }))).Item;
+  return it ? jobRow(it) : null;
+}
+
+/** Claim the lookup for `login`. False when one is already running (and not abandoned for `staleMs`). */
+async function startJob(login, staleMs) {
+  const now = Date.now();
+  try {
+    await send(
+      new PutCommand({
+        TableName: TABLE(),
+        Item: {
+          pk: jobKey(login),
+          sk: "META",
+          state: "running",
+          done: 0,
+          total: 0,
+          started_at: now,
+          gsi1pk: "JOB",
+          gsi1sk: login.toLowerCase(),
+          ttl: epoch(now + 86400 * 1000),
+        },
+        ConditionExpression: "attribute_not_exists(pk) OR #s <> :running OR started_at < :stale",
+        ExpressionAttributeNames: { "#s": "state" },
+        ExpressionAttributeValues: { ":running": "running", ":stale": now - staleMs },
+      })
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailure(e)) return false;
+    throw e;
+  }
+}
+
+const setJobTotal = (login, total) => update({ pk: jobKey(login), sk: "META" }, { set: { total } });
+const addJobDone = (login) => update({ pk: jobKey(login), sk: "META" }, { add: { done: 1 } });
+
+/** Finished jobs keep their result for a while (so the page can show it), then expire. */
+const finishJob = (login, state, message = "") =>
+  update(
+    { pk: jobKey(login), sk: "META" },
+    { set: { state, message, finished_at: Date.now(), ttl: epoch(Date.now() + 3600 * 1000) }, remove: ["gsi1pk", "gsi1sk"] }
   );
-  for (const { login } of rows) await purgeRepos(await deleteProfile(login));
-  return rows.length;
+
+/** Logins with a lookup running now (started within `staleMs`). */
+async function runningJobs(staleMs) {
+  const items = await queryAll({ IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :k", ExpressionAttributeValues: { ":k": "JOB" } });
+  const after = Date.now() - staleMs;
+  return items.filter((it) => it.state === "running" && it.started_at > after).map((it) => it.gsi1sk);
+}
+
+// ---------------------------------------------------------------------------
+// Rate limits (shared by every copy of the web function)
+// ---------------------------------------------------------------------------
+
+/** Count one hit in the current fixed window. Returns { count, resetMs }. */
+async function hitRateLimit(bucket, key, windowMs) {
+  const now = Date.now();
+  const window = Math.floor(now / windowMs);
+  const resetMs = (window + 1) * windowMs;
+  const res = await update(
+    { pk: `RL#${bucket}#${key}`, sk: String(window) },
+    { add: { n: 1 }, set: { ttl: epoch(resetMs) + 60 } },
+    { returnNew: true }
+  );
+  return { count: res.Attributes.n, resetMs };
 }
 
 module.exports = {
-  getPool,
+  client,
   closePool,
   ping,
-  fetchAll,
-  withTransaction,
   TRAFFIC_TABLES,
   PUBLIC_TABLES,
   upsertViews,
@@ -551,12 +815,18 @@ module.exports = {
   deleteExpiredSessions,
   deleteUser,
   upsertInstallation,
+  getInstallation,
   listInstallationIds,
   installationCollectedTimes,
   installationsForUser,
   replaceInstallationRepos,
   deleteInstallation,
   markInstallationCollected,
+  markCollecting,
+  clearCollecting,
+  markCancelled,
+  isCancelled,
+  clearCancelled,
   purgeRepos,
   visibleReposForUser,
   hasDataForUser,
@@ -567,5 +837,12 @@ module.exports = {
   profileRepos,
   deleteProfile,
   pruneProfiles,
-  sslOption,
+  getJob,
+  startJob,
+  setJobTotal,
+  addJobDone,
+  finishJob,
+  runningJobs,
+  hitRateLimit,
+  mapLimit,
 };

@@ -13,20 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
-    # A throwaway database for the integration tests (tests/db.integration.test.js).
+    # A throwaway DynamoDB for the integration tests (tests/db.integration.test.js).
     services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: repoledger_test
+      dynamodb:
+        image: amazon/dynamodb-local:latest
         ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+          - 8000:8000
 
     steps:
       - uses: actions/checkout@v4
@@ -41,5 +33,5 @@ jobs:
 
       - name: Run tests
         env:
-          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/repoledger_test
+          TEST_DYNAMODB_ENDPOINT: http://localhost:8000
         run: npm test

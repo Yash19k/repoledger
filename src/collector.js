@@ -19,24 +19,42 @@ function fromApi(inst) {
   };
 }
 
-// Installations whose owner deleted their data while a collection was running.
+// Installations whose owner deleted their data while a collection was running in this process. Collections in
+// another process (the AWS worker) see the database marker instead.
 const cancelled = new Set();
 /** Stop any running collection for this installation and clean up whatever it writes afterwards. */
-const cancel = (installationId) => cancelled.add(installationId);
+function cancel(installationId) {
+  cancelled.add(installationId);
+  return db.markCancelled(installationId).catch((e) => log.error(`Marking ${installationId} cancelled failed: ${e.message}`));
+}
 
-/** Refresh one installation's repo list and collect stats for each repo. */
-async function syncInstallation(inst) {
+async function isCancelled(installationId) {
+  if (cancelled.has(installationId)) return true;
+  try {
+    return await db.isCancelled(installationId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Refresh one installation's repo list and collect stats for each repo, starting at repo index `from`.
+ * When `shouldStop()` turns true (the worker is running out of time) it returns { resumeFrom } so the caller can
+ * continue in a fresh run; otherwise it returns {}.
+ */
+async function syncInstallation(inst, { from = 0, shouldStop = () => false } = {}) {
   const row = fromApi(inst);
   const touched = []; // repos this run may write stats for
   try {
     await db.upsertInstallation(row);
     if (row.suspended) {
       log.info(`Skipping suspended installation ${row.id} (${row.account_login})`);
-      return;
+      return {};
     }
 
     const gh = github.installationClient(row.id);
     const repos = await gh.paginate("/installation/repositories?per_page=100", "repositories");
+    repos.sort((a, b) => (a.full_name < b.full_name ? -1 : 1)); // a stable order, so a resumed run skips the right ones
     touched.push(...repos.map((r) => r.full_name));
     const removed = await db.replaceInstallationRepos(
       row.id,
@@ -47,29 +65,36 @@ async function syncInstallation(inst) {
       await db.purgeRepos(removed);
     }
 
-    log.info(`Installation ${row.id} (${row.account_login}): ${repos.length} repos`);
-    for (const repo of repos) {
-      if (cancelled.has(row.id)) break;
+    log.info(`Installation ${row.id} (${row.account_login}): ${repos.length} repos${from ? `, resuming at ${from}` : ""}`);
+    for (let i = from; i < repos.length; i++) {
+      if (await isCancelled(row.id)) return {};
+      if (shouldStop()) {
+        log.info(`  out of time; continuing installation ${row.id} at repo ${i} in a new run`);
+        return { resumeFrom: i };
+      }
       try {
-        await collectRepo(gh, repo, { traffic: true });
+        await collectRepo(gh, repos[i], { traffic: true });
       } catch (e) {
-        log.error(`Unexpected error collecting ${repo.full_name}: ${e.message}`);
+        log.error(`Unexpected error collecting ${repos[i].full_name}: ${e.message}`);
       }
     }
-    if (!cancelled.has(row.id)) await db.markInstallationCollected(row.id);
+    if (!(await isCancelled(row.id))) await db.markInstallationCollected(row.id);
+    return {};
   } finally {
-    if (cancelled.delete(row.id)) {
+    if (await isCancelled(row.id)) {
+      cancelled.delete(row.id);
       // The owner deleted their data mid-run. This run may have re-created the installation row or written stats
       // after the delete, so remove everything it could have touched, even if the run failed part-way.
       const covered = await db.deleteInstallation(row.id);
       await db.purgeRepos([...new Set([...covered, ...touched])]);
+      await db.clearCancelled(row.id).catch(() => {});
     }
   }
 }
 
-async function collectInstallationById(installationId) {
+async function collectInstallationById(installationId, opts) {
   const inst = await github.appClient().json(`/app/installations/${installationId}`);
-  await syncInstallation(inst);
+  return syncInstallation(inst, opts);
 }
 
 /** Run `fn` over `items` with at most `limit` running at once. */
@@ -81,7 +106,11 @@ async function eachLimit(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
-async function run() {
+/**
+ * Collect every installation. With `fanOut` (the AWS worker) each installation becomes its own task, so a big
+ * account can't push the others past the worker's 15-minute limit; otherwise they run here, a few at a time.
+ */
+async function run({ fanOut = false } = {}) {
   const installs = await github.appClient().paginate("/app/installations?per_page=100");
   log.info(`Found ${installs.length} installation(s)`);
 
@@ -97,6 +126,18 @@ async function run() {
   // Least recently collected first: if a run is cut short, the next one starts with whoever was skipped.
   const lastCollected = await db.installationCollectedTimes();
   installs.sort((a, b) => (lastCollected.get(a.id) || 0) - (lastCollected.get(b.id) || 0));
+
+  if (fanOut) {
+    const tasks = require("./tasks");
+    for (const inst of installs) {
+      await db.upsertInstallation(fromApi(inst));
+      if (inst.suspended_at) continue;
+      await db.markCollecting(inst.id).catch(() => {});
+      await tasks.dispatch({ type: "collect", installationId: inst.id });
+    }
+    log.info(`Started collection for ${installs.length} installation(s).`);
+    return;
+  }
 
   // Every installation has its own GitHub rate limit, so several can be collected at once.
   await eachLimit(installs, config.COLLECT_CONCURRENCY, async (inst) => {
