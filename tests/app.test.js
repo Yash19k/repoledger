@@ -895,3 +895,19 @@ test("blocking a network accepts addresses only, and IPv6 blocks the /56 like th
   assert.equal(networkKey("example.com", clientKey), null);
   assert.equal(networkKey("", clientKey), null);
 });
+
+test("/api/me says whether to show the Admin console link", async () => {
+  const realIds = config.ADMIN_USER_IDS;
+  config.ADMIN_USER_IDS = ["1"];
+  db.installationsForUser = async () => [];
+  try {
+    await withServer(async (base) => {
+      signIn([]);
+      assert.equal((await (await fetch(base + "/api/me", { headers: { cookie: "rl_session=x" } })).json()).admin, true);
+      config.ADMIN_USER_IDS = ["2"];
+      assert.equal((await (await fetch(base + "/api/me", { headers: { cookie: "rl_session=x" } })).json()).admin, false);
+    });
+  } finally {
+    config.ADMIN_USER_IDS = realIds;
+  }
+});

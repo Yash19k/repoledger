@@ -24,7 +24,7 @@ const tasks = require("./src/tasks");
 const metrics = require("./src/metrics");
 const settings = require("./src/settings");
 const ua = require("./src/ua");
-const { createAdminRouter } = require("./src/admin");
+const { createAdminRouter, roleOf } = require("./src/admin");
 
 const SESSION_COOKIE = "rl_session";
 const STATE_COOKIE = "rl_oauth_state";
@@ -518,6 +518,8 @@ function createApp() {
         })),
         repo_count: repos.length,
         has_data: repos.length ? await db.hasDataForUser(req.user.id) : false,
+        // Shows the "Admin console" link; the console itself checks the role on every request.
+        admin: !!roleOf(req.user),
         collecting: installs.some(isCollecting),
       });
     })

@@ -713,6 +713,8 @@
       h("li", {}, h("a", { href: `/u/${encodeURIComponent(user.login)}` }, "Your public profile")),
       manage ? h("li", {}, h("a", { href: manage, target: "_blank", rel: "noopener" }, "Choose repositories on GitHub ↗")) : null,
       installations.length ? h("li", {}, h("button", { type: "button", onclick: collectNow }, "Collect now")) : null,
+      state.me.admin ? h("li", { class: "sep", role: "separator" }) : null,
+      state.me.admin ? h("li", {}, h("a", { href: "/admin" }, "Admin console")) : null,
       h("li", { class: "sep", role: "separator" }),
       h("li", {}, h("button", { type: "button", onclick: signOut }, "Sign out")),
       h("li", {}, h("button", { type: "button", class: "danger", onclick: () => { close(); openDeleteDialog(); } }, "Delete my data…"))
