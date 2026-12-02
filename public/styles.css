@@ -154,6 +154,14 @@ input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-so
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-sm);
 }
 
+/* ---------- announcement (set in the admin console) ---------- */
+
+.site-banner {
+  padding: 9px 32px; text-align: center; font-size: 14px; color: var(--text);
+  background: var(--accent-soft); border-bottom: 1px solid var(--border);
+}
+.site-banner.warning { background: var(--warn-soft); }
+
 /* ---------- boot ---------- */
 
 .boot { position: fixed; inset: 0; display: grid; place-items: center; }

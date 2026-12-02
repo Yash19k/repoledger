@@ -21,6 +21,10 @@ const github = require("./src/github");
 const collector = require("./src/collector");
 const lookup = require("./src/public-lookup");
 const tasks = require("./src/tasks");
+const metrics = require("./src/metrics");
+const settings = require("./src/settings");
+const ua = require("./src/ua");
+const { createAdminRouter } = require("./src/admin");
 
 const SESSION_COOKIE = "rl_session";
 const STATE_COOKIE = "rl_oauth_state";
@@ -181,6 +185,7 @@ const loadSession = ah(async (req, res, next) => {
     req.sessionHash = sha256(token);
     try {
       req.user = await db.getSessionUser(req.sessionHash);
+      if (req.user) await metrics.markActive(req.user.id);
     } catch (e) {
       console.error("Session lookup failed:", e.message);
       return res.status(503).json({ error: "The database is unavailable. Try again shortly." });
@@ -279,7 +284,7 @@ const COLLECTING_STALE_MS = 20 * 60 * 1000;
 const isCollecting = (inst) => !!inst.collecting_since && Date.now() - new Date(inst.collecting_since).getTime() < COLLECTING_STALE_MS;
 
 /** Start collecting an installation in the background (the worker on AWS, this process locally). */
-async function kickCollection(inst) {
+async function kickCollection(inst, trigger = "user") {
   if (isCollecting(inst)) return;
   try {
     await db.markCollecting(inst.id);
@@ -287,12 +292,64 @@ async function kickCollection(inst) {
     console.error(`Marking installation ${inst.id} as collecting failed:`, e.message);
   }
   try {
-    await tasks.dispatch({ type: "collect", installationId: inst.id });
+    await tasks.dispatch({ type: "collect", installationId: inst.id, trigger });
   } catch (e) {
     console.error(`Starting collection for installation ${inst.id} failed:`, e.message);
     await db.clearCollecting(inst.id).catch(() => {});
   }
 }
+
+/**
+ * Uninstall the app from every installation a user has, then delete their data and sessions.
+ * Returns { ok: true } or { ok: false, error, manage_url } when GitHub didn't confirm an uninstall.
+ */
+async function deleteAccount(userId) {
+  const installs = await db.installationsForUser(userId);
+  // Uninstall first: if this fails we must not delete data that the next collection would re-create.
+  for (const inst of installs) {
+    try {
+      await github.uninstall(inst.id);
+    } catch (e) {
+      if (!(e instanceof github.GithubError && e.status === 404)) {
+        console.error(`Uninstall of ${inst.id} failed:`, e.message);
+        return {
+          ok: false,
+          error: "GitHub didn't confirm the uninstall. Remove the app from your GitHub settings, then try again.",
+          manage_url: github.manageUrl(inst.id),
+        };
+      }
+    }
+  }
+  for (const inst of installs) {
+    if (isCollecting(inst)) await collector.cancel(inst.id);
+    await db.purgeRepos(await db.deleteInstallation(inst.id));
+  }
+  await db.deleteUser(userId); // also removes sessions
+  return { ok: true };
+}
+
+/** Count API and sign-in requests: totals, errors, latency, and per route (for the admin console). */
+function requestMetrics(req, res, next) {
+  if (req.originalUrl.startsWith("/api/beacon")) return next();
+  const start = process.hrtime.bigint();
+  res.on("finish", () => {
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    const route = req.route && typeof req.route.path === "string" ? `${req.method} ${req.baseUrl}${req.route.path}` : null;
+    metrics.request({ route, status: res.statusCode, ms });
+  });
+  next();
+}
+
+/** Networks blocked from the admin console get nothing but a short refusal. */
+const blockNetworks = ah(async (req, res, next) => {
+  if (req.path === "/healthz") return next();
+  if (!(await settings.isNetworkBlocked(clientKey(req.ip)))) return next();
+  res.status(403);
+  if (req.path.startsWith("/api/") || req.path.startsWith("/auth/")) return res.json({ error: "Access from your network has been blocked." });
+  res.type("text/plain").send("Access from your network has been blocked.");
+});
+
+let flushTimer = null;
 
 // ---------------------------------------------------------------------------
 // App
@@ -315,6 +372,13 @@ function createApp() {
   );
   app.use(express.json({ limit: "10kb" }));
   app.use(["/api", "/auth"], noStore);
+  app.use(["/api", "/auth"], requestMetrics);
+  app.use(blockNetworks);
+  // A long-running server writes buffered analytics every 15 s (on AWS, lambda.js flushes after requests).
+  if (!process.env.AWS_LAMBDA_FUNCTION_NAME && !flushTimer) {
+    flushTimer = setInterval(() => metrics.flush(), 15 * 1000);
+    flushTimer.unref();
+  }
 
   const authLimit = limiter("auth", 30, 60 * 1000);
   const apiLimit = limiter("api", config.RATE_LIMIT_API_PER_MIN, 60 * 1000);
@@ -362,10 +426,22 @@ function createApp() {
 
       let token = null;
       try {
+        if ((await settings.get()).maintenance) return res.redirect("/?error=maintenance");
         token = await github.exchangeOAuthCode(String(code));
         const gh = github.userClient(token);
         const me = await gh.json("/user");
+        const existing = await db.getUser(me.id);
+        if (existing && existing.blocked) {
+          metrics.event("signin_blocked");
+          return res.redirect("/?error=blocked");
+        }
+        if (!existing && !(await settings.get()).signups_enabled) {
+          metrics.event("signin_blocked");
+          return res.redirect("/?error=signups_closed");
+        }
         await db.upsertUser({ id: me.id, login: me.login, avatar_url: me.avatar_url });
+        metrics.event("signin");
+        if (!existing) metrics.event("signup");
 
         // Record this person's installations of the app (personal accounts only for now).
         const installs = await gh.paginate("/user/installations?per_page=100", "installations");
@@ -384,7 +460,7 @@ function createApp() {
 
         const sessionToken = crypto.randomBytes(32).toString("base64url");
         const expires = new Date(Date.now() + config.SESSION_DAYS * 86400 * 1000);
-        await db.createSession(me.id, sha256(sessionToken), expires);
+        await db.createSession(me.id, sha256(sessionToken), expires, ua.describe(req.headers["user-agent"]));
         // Signing in again replaces the old session instead of leaving it valid for its remaining 30 days.
         const previous = readCookie(req, SESSION_COOKIE);
         if (previous) await db.deleteSession(sha256(previous)).catch(() => {});
@@ -393,11 +469,13 @@ function createApp() {
         // Read back what was just written (not through the by-account index, which can lag a moment behind).
         for (const id of mine) {
           const inst = await db.getInstallation(id);
-          if (inst && !inst.last_collected_at && !inst.suspended) await kickCollection(inst);
+          if (inst && !inst.last_collected_at && !inst.suspended) await kickCollection(inst, "signin");
         }
         res.redirect("/");
       } catch (e) {
         console.error("Sign-in failed:", e.message);
+        metrics.event("signin_fail");
+        metrics.recordError("web", "sign-in", e);
         res.redirect("/?error=signin");
       } finally {
         if (token) github.revokeUserToken(token).catch(() => {});
@@ -481,6 +559,7 @@ function createApp() {
     loadSession,
     requireUser,
     ah(async (req, res) => {
+      if ((await settings.get()).maintenance) return res.status(503).json({ error: "RepoLedger is in maintenance mode. Try again later." });
       const installs = (await db.installationsForUser(req.user.id)).filter((i) => !i.suspended);
       if (!installs.length) return res.status(400).json({ error: "Install the app on GitHub first." });
       const recent = installs.find(
@@ -507,26 +586,8 @@ function createApp() {
     loadSession,
     requireUser,
     ah(async (req, res) => {
-      const installs = await db.installationsForUser(req.user.id);
-      // Uninstall first: if this fails we must not delete data that the next collection would re-create.
-      for (const inst of installs) {
-        try {
-          await github.uninstall(inst.id);
-        } catch (e) {
-          if (!(e instanceof github.GithubError && e.status === 404)) {
-            console.error(`Uninstall of ${inst.id} failed:`, e.message);
-            return res.status(502).json({
-              error: "GitHub didn't confirm the uninstall. Remove the app from your GitHub settings, then try again.",
-              manage_url: github.manageUrl(inst.id),
-            });
-          }
-        }
-      }
-      for (const inst of installs) {
-        if (isCollecting(inst)) await collector.cancel(inst.id);
-        await db.purgeRepos(await db.deleteInstallation(inst.id));
-      }
-      await db.deleteUser(req.user.id); // also removes sessions
+      const result = await deleteAccount(req.user.id);
+      if (!result.ok) return res.status(502).json({ error: result.error, manage_url: result.manage_url });
       res.append("Set-Cookie", cookie(SESSION_COOKIE, "", { maxAge: 0 }));
       res.json({ ok: true });
     })
@@ -539,12 +600,19 @@ function createApp() {
     ah(async (req, res) => {
       const { login } = req.params;
       if (!lookup.isValidLogin(login)) return res.status(400).json({ status: "invalid", error: "That isn't a valid GitHub username." });
+      if (await settings.isLoginBlocked(login)) return res.status(404).json({ status: "not_found" });
+      const flags = await settings.get();
+      const refreshAllowed = flags.lookups_enabled && !flags.maintenance;
 
       let profile = await db.getProfile(login);
       let job = await lookup.status(login);
       const cached = profile && profile.fetched_at;
 
-      if (lookup.isStale(profile) && job?.state !== "running") {
+      if (!refreshAllowed && !cached && job?.state !== "running") {
+        return res.status(503).json({ status: "disabled", error: "Username lookups are paused right now. Try again later." });
+      }
+
+      if (refreshAllowed && lookup.isStale(profile) && job?.state !== "running") {
         if (job?.state === "not_found") return res.status(404).json({ status: "not_found" });
         if (job?.state === "error" && !cached) return res.status(502).json({ status: "error", error: job.message });
         if (!job) {
@@ -556,6 +624,7 @@ function createApp() {
             }
           } else if ((await lookupStarts.allow(clientKey(req.ip))) === 0) {
             await lookup.start(login);
+            metrics.event("lk_start");
           } else if (!cached) {
             return res.status(429).json({ status: "limited", error: "Too many lookups from your network. Try again later." });
           }
@@ -589,6 +658,7 @@ function createApp() {
     ah(async (req, res) => {
       const { login } = req.params;
       if (!lookup.isValidLogin(login)) return res.status(400).json({ error: "Invalid username." });
+      if (await settings.isLoginBlocked(login)) return res.status(404).json({ error: "Not found." });
       const range = parseRange(req, res);
       if (!range) return;
       const allowed = (await db.profileRepos(login)).map((r) => r.repo);
@@ -604,8 +674,36 @@ function createApp() {
     })
   );
 
-  app.get("/api/config", (req, res) =>
-    res.json({ app_name: config.APP_NAME, source_url: config.SOURCE_URL || null, sign_in: github.isAppConfigured() })
+  app.get(
+    "/api/config",
+    ah(async (req, res) => {
+      const s = await settings.get();
+      res.json({
+        app_name: config.APP_NAME,
+        source_url: config.SOURCE_URL || null,
+        sign_in: github.isAppConfigured() && !s.maintenance,
+        announcement: settings.activeAnnouncement(s),
+        maintenance: !!s.maintenance,
+        lookups: !!s.lookups_enabled && !s.maintenance,
+      });
+    })
+  );
+
+  // Anonymous page-visit beacon (public/beacon.js): no cookies, no IP addresses stored.
+  app.post(
+    "/api/beacon",
+    sameOrigin,
+    ah(async (req, res) => {
+      await metrics
+        .beacon(req.body, { userAgent: req.headers["user-agent"], signedIn: !!readCookie(req, SESSION_COOKIE), selfHost: new URL(PUBLIC_ORIGIN).hostname })
+        .catch(() => {});
+      res.status(204).end();
+    })
+  );
+
+  app.use(
+    "/api/admin",
+    createAdminRouter({ ah, loadSession, sameOrigin, clientKey, kickCollection, isCollecting, deleteAccount, configWarnings })
   );
 
   app.use("/api", (req, res) => res.status(404).json({ error: "Not found." }));
@@ -622,6 +720,9 @@ function createApp() {
   app.get(/^\/u\/[^/]+\/?$/, page("index.html"));
   app.get(/^\/how-it-works\/?$/, page("how-it-works.html"));
   app.get(/^\/deploy\/?$/, page("deploy.html"));
+  app.get(/^\/admin\/?$/, (req, res) =>
+    res.sendFile(path.join(__dirname, "public", "admin.html"), { headers: { "Cache-Control": "no-cache", "X-Robots-Tag": "noindex" } })
+  );
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
@@ -630,6 +731,7 @@ function createApp() {
       return res.status(err.status || 400).json({ error: "Invalid request body." });
     }
     console.error(err);
+    metrics.recordError("web", `${req.method} ${req.path}`, err, { status: 500 });
     if (res.headersSent) return next(err);
     res.status(500).json({ error: "Something went wrong." });
   });
@@ -665,7 +767,7 @@ async function maintenance() {
   }
 }
 
-module.exports = { createApp, clientKey, configWarnings, maintenance };
+module.exports = { createApp, clientKey, configWarnings, maintenance, deleteAccount };
 
 if (require.main === module) {
   maintenance();
@@ -687,7 +789,7 @@ if (require.main === module) {
   // Hosts send SIGTERM before replacing an instance: finish in-flight requests, then close the database pool.
   const shutdown = (signal) => {
     console.log(`${signal} received: shutting down.`);
-    server.close(() => db.closePool().finally(() => process.exit(0)));
+    server.close(() => metrics.flush().finally(() => db.closePool().finally(() => process.exit(0))));
     server.closeIdleConnections();
     setTimeout(() => process.exit(0), 10 * 1000).unref();
   };

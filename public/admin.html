@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Admin · RepoLedger</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232563eb'/><rect x='8' y='17' width='4' height='7' rx='1' fill='white'/><rect x='14' y='12' width='4' height='12' rx='1' fill='white'/><rect x='20' y='8' width='4' height='16' rx='1' fill='white'/></svg>" />
+    <script src="/theme-init.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/admin.css" />
+  </head>
+  <body class="admin-body">
+    <div id="boot" class="boot"><span class="spinner" aria-hidden="true"></span><span class="sr-only">Loading</span></div>
+
+    <main id="gate" class="gate" hidden>
+      <div class="gate-card card">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="currentColor"/><rect x="8" y="17" width="4" height="7" rx="1" fill="#fff"/><rect x="14" y="12" width="4" height="12" rx="1" fill="#fff"/><rect x="20" y="8" width="4" height="16" rx="1" fill="#fff"/></svg>
+        <h1>Admin console</h1>
+        <p id="gate-text">Sign in with an account that has admin access.</p>
+        <div class="gate-actions">
+          <a class="btn btn-primary" href="/auth/login" id="gate-signin">Sign in with GitHub</a>
+          <a class="btn btn-ghost" href="/">Back to RepoLedger</a>
+        </div>
+      </div>
+    </main>
+
+    <div id="console" class="console" hidden>
+      <aside class="side" id="side" aria-label="Admin navigation">
+        <a class="brand side-brand" href="#/overview">
+          <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true"><rect width="32" height="32" rx="7" fill="currentColor"/><rect x="8" y="17" width="4" height="7" rx="1" fill="#fff"/><rect x="14" y="12" width="4" height="12" rx="1" fill="#fff"/><rect x="20" y="8" width="4" height="16" rx="1" fill="#fff"/></svg>
+          <span>RepoLedger</span><span class="side-tag">Admin</span>
+        </a>
+        <nav id="side-nav" class="side-nav"></nav>
+        <div class="side-foot">
+          <a class="side-link" href="/">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Back to the site
+          </a>
+        </div>
+      </aside>
+      <div class="side-scrim" id="side-scrim" hidden></div>
+
+      <div class="main">
+        <header class="topbar">
+          <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Open navigation" aria-controls="side" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+          <div class="crumbs" id="crumbs"></div>
+          <div class="topbar-right">
+            <span class="env" id="env"></span>
+            <button id="theme-toggle" class="icon-btn" type="button"></button>
+            <div class="me" id="me"></div>
+          </div>
+        </header>
+        <main class="view" id="view" tabindex="-1"></main>
+      </div>
+    </div>
+
+    <dialog id="modal" class="dialog admin-dialog"></dialog>
+
+    <script src="/vendor/plotly.min.js"></script>
+    <script src="/admin-core.js"></script>
+    <script src="/admin-pages.js"></script>
+  </body>
+</html>

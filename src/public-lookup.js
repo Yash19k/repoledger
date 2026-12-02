@@ -112,11 +112,14 @@ async function refreshProfile(login, shouldStop) {
  */
 async function run(login, { shouldStop = () => false } = {}) {
   const key = login.toLowerCase();
+  const metrics = require("./metrics");
   try {
     await refreshProfile(login, shouldStop);
     await db.finishJob(key, "done");
+    metrics.event("lk_done");
   } catch (e) {
     if (e.status === 404) {
+      metrics.event("lk_nf");
       await db.finishJob(key, "not_found").catch(() => {});
       await db.deleteProfile(key).then(db.purgeRepos).catch(() => {});
       return;
@@ -128,17 +131,18 @@ async function run(login, { shouldStop = () => false } = {}) {
           ? "This lookup took too long. Try again shortly."
           : "Couldn't reach GitHub. Try again shortly.";
     log.error(`Public lookup ${login} failed: ${e.message}`);
+    metrics.event("lk_err");
     await db.finishJob(key, "error", message).catch(() => {});
   }
 }
 
 /** Start a background refresh (callers check hasCapacity first). */
-async function start(login) {
+async function start(login, trigger = "user") {
   const key = login.toLowerCase();
   // Someone else may have started this very lookup a moment ago: then there's nothing to do.
   if (!(await db.startJob(key, STALE_MS))) return true;
   try {
-    await require("./tasks").dispatch({ type: "lookup", login });
+    await require("./tasks").dispatch({ type: "lookup", login, trigger });
   } catch (e) {
     log.error(`Starting lookup ${login} failed: ${e.message}`);
     await db.finishJob(key, "error", "Couldn't start the lookup. Try again shortly.").catch(() => {});

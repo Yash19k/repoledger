@@ -19,6 +19,14 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional link to the source code, shown on the landing page.
+  AdminUserIds:
+    Type: String
+    Default: ""
+    Description: Admin console owners, as GitHub user ids (comma-separated numbers).
+  AppVersion:
+    Type: String
+    Default: ""
+    Description: The git commit being deployed (shown in the admin console).
   PublicUrl:
     Type: String
     Default: ""
@@ -50,6 +58,8 @@ Globals:
         GITHUB_APP_SLUG: !Ref GitHubAppSlug
         GITHUB_APP_CLIENT_ID: !Ref GitHubAppClientId
         SOURCE_URL: !Ref SourceUrl
+        ADMIN_USER_IDS: !Ref AdminUserIds
+        APP_VERSION: !Ref AppVersion
 
 Resources:
   # ---------------------------------------------------------------------------

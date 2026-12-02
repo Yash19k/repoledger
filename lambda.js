@@ -101,7 +101,12 @@ function forward(event, { port, agent }) {
   });
 }
 
-exports.web = async (event) => forward(event, await startLocalServer());
+exports.web = async (event) => {
+  const res = await forward(event, await startLocalServer());
+  // Buffered analytics: written by the first request after a quiet spell, then at most every 15 s per instance.
+  await require("./src/metrics").flushIfDue();
+  return res;
+};
 
 // ---------------------------------------------------------------------------
 // Worker
@@ -115,7 +120,7 @@ exports.worker = async (event, context) => {
   const tasks = require("./src/tasks");
   const shouldStop = () => (context && context.getRemainingTimeInMillis ? context.getRemainingTimeInMillis() < SAFETY_MS : false);
   console.log(`Task: ${JSON.stringify(event)}`);
-  await tasks.run(event, { shouldStop });
+  await tasks.run({ trigger: "schedule", ...event }, { shouldStop });
 };
 
 exports._test = { forward, loadSecrets, SECRETS };

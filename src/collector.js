@@ -43,13 +43,21 @@ async function isCancelled(installationId) {
  * continue in a fresh run; otherwise it returns {}.
  */
 async function syncInstallation(inst, { from = 0, shouldStop = () => false } = {}) {
+  const metrics = require("./metrics");
   const row = fromApi(inst);
   const touched = []; // repos this run may write stats for
+  const started = Date.now();
+  let collected = 0;
+  let failed = false;
   try {
     await db.upsertInstallation(row);
     if (row.suspended) {
       log.info(`Skipping suspended installation ${row.id} (${row.account_login})`);
-      return {};
+      return { skipped: "suspended" };
+    }
+    if (await accountBlocked(row.account_id)) {
+      log.info(`Skipping installation ${row.id} (${row.account_login}): the account is blocked`);
+      return { skipped: "account blocked" };
     }
 
     const gh = github.installationClient(row.id);
@@ -74,13 +82,19 @@ async function syncInstallation(inst, { from = 0, shouldStop = () => false } = {
       }
       try {
         await collectRepo(gh, repos[i], { traffic: true });
+        collected++;
       } catch (e) {
         log.error(`Unexpected error collecting ${repos[i].full_name}: ${e.message}`);
       }
     }
     if (!(await isCancelled(row.id))) await db.markInstallationCollected(row.id);
-    return {};
+    return { repos: repos.length };
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
+    metrics.event(failed ? "col_fail" : "col_ok");
+    metrics.hour({ col_repos: collected, col_ms: Date.now() - started });
     if (await isCancelled(row.id)) {
       cancelled.delete(row.id);
       // The owner deleted their data mid-run. This run may have re-created the installation row or written stats
@@ -89,6 +103,16 @@ async function syncInstallation(inst, { from = 0, shouldStop = () => false } = {
       await db.purgeRepos([...new Set([...covered, ...touched])]);
       await db.clearCancelled(row.id).catch(() => {});
     }
+  }
+}
+
+/** Blocked from the admin console: their installation is left alone until they're unblocked. */
+async function accountBlocked(accountId) {
+  try {
+    const u = await db.getUser(accountId);
+    return !!(u && u.blocked);
+  } catch {
+    return false;
   }
 }
 
@@ -133,10 +157,10 @@ async function run({ fanOut = false } = {}) {
       await db.upsertInstallation(fromApi(inst));
       if (inst.suspended_at) continue;
       await db.markCollecting(inst.id).catch(() => {});
-      await tasks.dispatch({ type: "collect", installationId: inst.id });
+      await tasks.dispatch({ type: "collect", installationId: inst.id, trigger: "collect-all" });
     }
     log.info(`Started collection for ${installs.length} installation(s).`);
-    return;
+    return { installations: installs.length };
   }
 
   // Every installation has its own GitHub rate limit, so several can be collected at once.
@@ -148,6 +172,7 @@ async function run({ fanOut = false } = {}) {
     }
   });
   log.info("Collection complete.");
+  return { installations: installs.length };
 }
 
 module.exports = { run, collectInstallationById, syncInstallation, cancel, eachLimit };

@@ -64,6 +64,15 @@ module.exports = {
   // Token for public username lookups (no scopes needed). Without one, GitHub allows only 60 requests/hour.
   GITHUB_PUBLIC_TOKEN: process.env.GITHUB_PUBLIC_TOKEN || process.env.GH_TOKEN || null,
 
+  // Admin console owners: GitHub user ids (numbers, not usernames: a username can be renamed and taken by someone
+  // else), comma-separated. Owners can grant "admin" and "viewer" to others from the console.
+  ADMIN_USER_IDS: (process.env.ADMIN_USER_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s)),
+  // Shown in the admin console (the deploy script sets the git commit).
+  APP_VERSION: process.env.APP_VERSION || null,
+
   SESSION_DAYS: 30,
   PUBLIC_CACHE_HOURS: 6,
   PUBLIC_MAX_REPOS: 60,

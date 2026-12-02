@@ -833,7 +833,31 @@
     signin: "GitHub sign-in didn't complete. Please try again.",
     denied: "Sign-in was cancelled.",
     deleted: "Your data has been deleted and RepoLedger was uninstalled from your GitHub account.",
+    blocked: "This account can't sign in to RepoLedger.",
+    signups_closed: "New sign-ups are paused right now. Username lookups still work.",
+    maintenance: "RepoLedger is down for maintenance. Sign-in will be back shortly.",
   };
+
+  /** Count this view for the anonymous visit stats (beacon.js). */
+  const track = (page, login) => {
+    try {
+      if (window.rlTrack) window.rlTrack(page, login);
+    } catch {
+      /* never let analytics break the page */
+    }
+  };
+  const profileLogin = () => {
+    const m = location.pathname.match(/^\/u\/([^/]+)\/?$/);
+    return m ? m[1] : null;
+  };
+
+  /** The admin's announcement (or the maintenance notice), shown above the header. */
+  function renderAnnouncement() {
+    const c = state.config || {};
+    const a = c.announcement || (c.maintenance ? { text: "RepoLedger is in maintenance mode: sign-in and new lookups are paused for now.", tone: "warning" } : null);
+    if (!a || document.querySelector(".site-banner")) return;
+    document.body.prepend(h("div", { class: `site-banner ${a.tone === "warning" ? "warning" : ""}`, role: "status" }, a.text));
+  }
 
   // -------------------------------------------------------------------------
   // Landing demo: what GitHub keeps (14 days) vs what RepoLedger keeps
@@ -960,6 +984,7 @@
 
   function showLanding() {
     showOnly("landing");
+    track("landing");
     renderDemo();
     document.title = APP;
     const params = new URLSearchParams(location.search);
@@ -1000,6 +1025,7 @@
 
   function onboard(...children) {
     showOnly("onboard");
+    track(profileLogin() ? "profile" : "onboarding", profileLogin());
     $("onboard").replaceChildren(...children);
   }
 
@@ -1372,6 +1398,7 @@
 
   async function startDashboard(mode, publicRepos) {
     state.mode = mode;
+    track(mode === "owner" ? "dashboard" : "profile", mode === "owner" ? null : profileLogin());
     let repos = publicRepos || [];
     if (mode === "owner") {
       try {
@@ -1512,6 +1539,7 @@
     } catch {
       /* defaults */
     }
+    renderAnnouncement();
     try {
       state.me = await fetchMe();
     } catch {

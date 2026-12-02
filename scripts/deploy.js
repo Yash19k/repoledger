@@ -9,7 +9,8 @@
  *
  * Settings come from the environment, falling back to .env: GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_CLIENT_ID,
  * GITHUB_APP_CLIENT_SECRET, GITHUB_APP_PRIVATE_KEY (or _PATH), GITHUB_PUBLIC_TOKEN (no scopes), SOURCE_URL.
- * Optional: STACK_NAME (default repoledger), AWS_REGION (default: your AWS CLI default), DEPLOY_PUBLIC_URL (custom domain).
+ * Optional: STACK_NAME (default repoledger), AWS_REGION (default: your AWS CLI default), DEPLOY_PUBLIC_URL (custom domain),
+ * ADMIN_USER_IDS (admin console owners: GitHub user ids, comma-separated).
  */
 
 const fs = require("fs");
@@ -99,7 +100,15 @@ async function storeSecrets(region) {
 
 // ---- 3 + 4. Deploy and check ----
 
-const SAFE = /^[\w.:/@+-]*$/;
+const SAFE = /^[\w.:/@+,-]*$/;
+
+/** The commit being deployed, marked "-dirty" when there are uncommitted changes. */
+function gitCommit() {
+  const sha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+  if (sha.status !== 0) return "";
+  const dirty = spawnSync("git", ["status", "--porcelain"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
+  return sha.stdout.trim().slice(0, 12) + (dirty ? "-dirty" : "");
+}
 
 function deploy(region) {
   const params = {
@@ -108,6 +117,8 @@ function deploy(region) {
     GitHubAppClientId: setting("GITHUB_APP_CLIENT_ID"),
     SourceUrl: setting("SOURCE_URL"),
     PublicUrl: process.env.DEPLOY_PUBLIC_URL || "",
+    AdminUserIds: setting("ADMIN_USER_IDS"),
+    AppVersion: gitCommit(),
   };
   for (const [k, v] of Object.entries(params)) {
     if (!SAFE.test(v)) {

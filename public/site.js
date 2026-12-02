@@ -84,6 +84,22 @@
       });
   }
 
+  // ---- The admin's announcement (or the maintenance notice), above the header ----
+
+  fetch("/api/config", { credentials: "same-origin", headers: { Accept: "application/json" } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((c) => {
+      if (!c) return;
+      const a = c.announcement || (c.maintenance ? { text: "RepoLedger is in maintenance mode: sign-in and new lookups are paused for now.", tone: "warning" } : null);
+      if (!a) return;
+      const el = document.createElement("div");
+      el.className = `site-banner${a.tone === "warning" ? " warning" : ""}`;
+      el.setAttribute("role", "status");
+      el.textContent = a.text;
+      document.body.prepend(el);
+    })
+    .catch(() => {});
+
   // ---- Tables stack on phones: label each cell with its column header ----
 
   for (const table of document.querySelectorAll(".doc-table table")) {

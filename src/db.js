@@ -349,31 +349,43 @@ const getContributors = snapshotRows("contributors", "author");
 // Users & sessions
 // ---------------------------------------------------------------------------
 
+/** Records a sign-in. Users are listed by kind in gsi1 (the admin console's user list). */
 function upsertUser({ id, login, avatar_url }) {
   const now = nowIso();
-  return update({ pk: userKey(id), sk: "META" }, { set: { id, login, avatar_url: avatar_url ?? null, last_login_at: now }, setIfMissing: { created_at: now } });
+  return update(
+    { pk: userKey(id), sk: "META" },
+    { set: { id, login, avatar_url: avatar_url ?? null, last_login_at: now, gsi1pk: "USER", gsi1sk: String(id) }, setIfMissing: { created_at: now } }
+  );
 }
 
-function createSession(userId, tokenHash, expiresAt) {
+/** A user's record, or null. Throws on database errors. */
+async function getUser(id) {
+  return (await send(new GetCommand({ TableName: TABLE(), Key: { pk: userKey(id), sk: "META" }, ConsistentRead: true }))).Item || null;
+}
+
+/** `device` is a short description of the browser ("Chrome on Windows"), shown in the admin console. */
+function createSession(userId, tokenHash, expiresAt, device = null) {
   const ms = new Date(expiresAt).getTime();
   const ttl = epoch(ms);
+  const created = Date.now();
   return send(
     new TransactWriteCommand({
       TransactItems: [
-        { Put: { TableName: TABLE(), Item: { pk: `S#${tokenHash}`, sk: "META", user_id: userId, expires_at: ms, ttl } } },
-        { Put: { TableName: TABLE(), Item: { pk: userKey(userId), sk: `S#${tokenHash}`, ttl } } },
+        { Put: { TableName: TABLE(), Item: { pk: `S#${tokenHash}`, sk: "META", user_id: userId, expires_at: ms, created_at: created, device, ttl } } },
+        { Put: { TableName: TABLE(), Item: { pk: userKey(userId), sk: `S#${tokenHash}`, expires_at: ms, created_at: created, device, ttl } } },
       ],
     })
   );
 }
 
-/** Throws on database errors so callers can tell "signed out" from "database down". */
+/** Throws on database errors so callers can tell "signed out" from "database down". Blocked users are signed out. */
 async function getSessionUser(tokenHash) {
   const s = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: `S#${tokenHash}`, sk: "META" } }))).Item;
   // TTL deletion can lag by a day or two, so expiry is checked here too.
   if (!s || s.expires_at <= Date.now()) return null;
   const u = (await send(new GetCommand({ TableName: TABLE(), Key: { pk: userKey(s.user_id), sk: "META" } }))).Item;
-  return u ? { id: u.id, login: u.login, avatar_url: u.avatar_url ?? null } : null;
+  if (!u || u.blocked) return null;
+  return { id: u.id, login: u.login, avatar_url: u.avatar_url ?? null, role: u.role || null, last_active_at: u.last_active_at || null };
 }
 
 async function deleteSession(tokenHash) {
@@ -784,7 +796,11 @@ async function hitRateLimit(bucket, key, windowMs) {
   return { count: res.Attributes.n, resetMs };
 }
 
+// Building blocks for the admin console and analytics (src/admin-store.js, src/metrics.js).
+const internal = { send, queryAll, queryPrefix, update, updateExisting, putAll, deleteAll, batchGet, batchWrite, TABLE, epoch, nowIso, isConditionFailure, userKey, instKey, profileKey, installationRow, countRepos, userInstallations, installationRepoItems };
+
 module.exports = {
+  internal,
   client,
   closePool,
   ping,
@@ -809,6 +825,7 @@ module.exports = {
   getPopularPaths,
   getContributors,
   upsertUser,
+  getUser,
   createSession,
   getSessionUser,
   deleteSession,

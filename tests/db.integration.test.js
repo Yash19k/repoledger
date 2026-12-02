@@ -344,3 +344,85 @@ test("end to end: the owner dashboard and public lookups read real data", { skip
     server.close();
   }
 });
+
+test("analytics: page views, visitors, online now and server counters add up", { skip }, async () => {
+  const metrics = require("../src/metrics");
+  const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+  const vid = crypto.randomBytes(16).toString("hex");
+  await metrics.beacon({ vid, event: "view", page: "landing", ref: "https://news.ycombinator.com/", lang: "en-IN", first: true }, { userAgent: ua });
+  await metrics.beacon({ vid, event: "view", page: "profile", login: "Octocat" }, { userAgent: ua });
+  await metrics.beacon({ vid, event: "beat", page: "profile", secs: 30 }, { userAgent: ua });
+  metrics.request({ route: "GET /api/data", status: 200, ms: 40 });
+  metrics.request({ route: "GET /api/data", status: 500, ms: 900 });
+  metrics.event("signin");
+  await metrics.flush();
+
+  const live = await metrics.live();
+  assert.equal(live.online, 1);
+  assert.equal(live.visitors[0].page, "profile");
+  const a = await metrics.analytics("24h", "UTC");
+  assert.equal(a.totals.visitors, 1);
+  assert.equal(a.totals.page_views, 2);
+  assert.equal(a.totals.new_visitors, 1);
+  assert.equal(a.totals.avg_secs, 30);
+  // Earlier tests in this file made requests through the server too.
+  assert.ok(a.totals.requests >= 2);
+  assert.ok(a.totals.errors_5xx >= 1);
+  assert.ok(a.totals.signins >= 1);
+  assert.deepEqual(a.referrers, [{ name: "news.ycombinator.com", n: 1 }]);
+  assert.deepEqual(a.profiles, [{ name: "octocat", n: 1 }]);
+  assert.equal(a.browsers[0].name, "Chrome");
+  const data = a.endpoints.find((e) => e.route === "GET /api/data");
+  assert.ok(data && data.errors >= 1);
+  assert.equal(a.series.length, 24);
+
+  await metrics.recordTask({ type: "maintenance", trigger: "schedule", ok: true, ms: 12, detail: "0 old lookups deleted" });
+  await metrics.recordError("web", "GET /x", new Error("boom"));
+  assert.equal((await metrics.listTasks(1))[0].type, "maintenance");
+  assert.equal((await metrics.listErrors(1))[0].message, "boom");
+});
+
+test("admin store: blocking signs a user out, roles and the audit log", { skip }, async () => {
+  const store = require("../src/admin-store");
+  await db.upsertUser({ id: 777, login: "mallory", avatar_url: null });
+  const token = crypto.randomBytes(32).toString("hex");
+  await db.createSession(777, token, new Date(Date.now() + 86400e3), "Firefox on Linux");
+  assert.equal((await db.getSessionUser(token)).login, "mallory");
+  const m = (await store.listUsers()).find((u) => u.id === 777);
+  assert.equal(m.sessions, 1);
+  assert.equal((await store.getUserDetail(777)).sessions[0].device, "Firefox on Linux");
+
+  await store.setBlocked(777, true, { reason: "spam", by: "boss" });
+  assert.equal(await db.getSessionUser(token), null, "blocked users are signed out");
+  assert.equal((await store.getUserDetail(777)).sessions.length, 0);
+  await store.setBlocked(777, false);
+  assert.equal((await db.getUser(777)).blocked, undefined);
+
+  await store.setRole(777, "viewer");
+  assert.equal((await db.getUser(777)).role, "viewer");
+
+  await store.audit({ actor: { id: 1, login: "boss" }, action: "user.block", target: "user:777", detail: "spam" });
+  const log = await store.auditLog({ months: 1 });
+  assert.equal(log[0].action, "user.block");
+  assert.equal(log[0].actor_login, "boss");
+});
+
+test("settings: saved flags and block lists reach every server", { skip }, async () => {
+  const settings = require("../src/settings");
+  await settings.save({ maintenance: true, announcement: { text: "  Back soon  ", tone: "warning" } }, "boss");
+  const s = await settings.get();
+  assert.equal(s.maintenance, true);
+  assert.deepEqual(settings.activeAnnouncement(s), { text: "Back soon", tone: "warning" });
+  await settings.save({ announcement: { text: "old", until: "2000-01-01T00:00:00Z" } }, "boss");
+  assert.equal(settings.activeAnnouncement(await settings.get()), null, "expired announcements disappear");
+  await settings.save({ maintenance: false, announcement: null }, "boss");
+
+  await settings.blockNetwork("198.51.100.9", { reason: "flood", hours: 1, by: "boss" });
+  assert.equal(await settings.isNetworkBlocked("198.51.100.9"), true);
+  await settings.unblockNetwork("198.51.100.9");
+  assert.equal(await settings.isNetworkBlocked("198.51.100.9"), false);
+  await settings.blockLogin("OptOut", { reason: "asked", by: "boss" });
+  assert.equal(await settings.isLoginBlocked("optout"), true);
+  await settings.unblockLogin("optout");
+  assert.equal(await settings.isLoginBlocked("OPTOUT"), false);
+});

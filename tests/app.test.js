@@ -140,7 +140,8 @@ test("pages only load scripts from files, as the Content-Security-Policy require
     for (const [, src] of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
       assert.ok(src.startsWith("/"), `${page} loads a script from another origin: ${src}`);
     }
-    // Every page links to both guides.
+    // Every public page links to both guides (the admin console is internal).
+    if (page === "admin.html") continue;
     assert.match(html, /href="\/how-it-works"/, `${page} doesn't link to /how-it-works`);
     assert.match(html, /href="\/deploy"/, `${page} doesn't link to /deploy`);
   }
@@ -551,6 +552,7 @@ test("signing in again ends the previous session", async () => {
   github.revokeUserToken = async () => {};
   const deleted = [];
   Object.assign(db, {
+    getUser: async () => null,
     upsertUser: async () => {},
     createSession: async () => {},
     deleteSession: async (hash) => deleted.push(hash),
@@ -757,7 +759,7 @@ test("a collection that runs out of worker time hands the rest to a new run", as
     assert.deepEqual(first, { resumeFrom: 1 });
     assert.equal(marked, false, "not finished, so not marked collected");
     const second = await collector.syncInstallation(inst, { from: first.resumeFrom });
-    assert.deepEqual(second, {});
+    assert.deepEqual(second, { repos: 3 });
     assert.equal(marked, true);
   } finally {
     github.installationClient = realClient;
@@ -787,4 +789,109 @@ test("worker tasks: collect resumes in a new task and clears 'collecting' only w
   assert.deepEqual(runs, [0, 4]);
   assert.deepEqual(cleared, [7]);
   await assert.rejects(tasks.run({ type: "nope" }), /Unknown task/);
+});
+
+// ---------------------------------------------------------------------------
+// Admin console and analytics
+// ---------------------------------------------------------------------------
+
+test("the admin API is a 404 for visitors and regular users, and only owners and granted roles get in", async () => {
+  const realIds = config.ADMIN_USER_IDS;
+  config.ADMIN_USER_IDS = ["42"];
+  try {
+    await withServer(async (base) => {
+      assert.equal((await fetch(base + "/api/admin/me")).status, 404, "signed out");
+      db.getSessionUser = async () => ({ id: 1, login: "me", role: null });
+      assert.equal((await fetch(base + "/api/admin/me", { headers: { cookie: "rl_session=x" } })).status, 404, "regular user");
+      db.getSessionUser = async () => ({ id: 1, login: "me", role: "superuser" });
+      assert.equal((await fetch(base + "/api/admin/me", { headers: { cookie: "rl_session=x" } })).status, 404, "unknown role");
+      db.getSessionUser = async () => ({ id: 42, login: "boss", role: null });
+      const me = await (await fetch(base + "/api/admin/me", { headers: { cookie: "rl_session=x" } })).json();
+      assert.equal(me.role, "owner");
+      assert.equal(me.can_write, true);
+      db.getSessionUser = async () => ({ id: 7, login: "watcher", role: "viewer" });
+      const v = await (await fetch(base + "/api/admin/me", { headers: { cookie: "rl_session=x" } })).json();
+      assert.equal(v.role, "viewer");
+      assert.equal(v.can_write, false);
+    });
+  } finally {
+    config.ADMIN_USER_IDS = realIds;
+  }
+});
+
+test("admin changes need a writer role and a same-site request", async () => {
+  const post = (base, origin, body) =>
+    fetch(base + "/api/admin/jobs/run", { method: "POST", headers: { cookie: "rl_session=x", origin, "content-type": "application/json" }, body: JSON.stringify(body) });
+  await withServer(async (base) => {
+    db.getSessionUser = async () => ({ id: 7, login: "watcher", role: "viewer" });
+    assert.equal((await post(base, "http://localhost:8600", { type: "maintenance" })).status, 403, "viewers are read-only");
+    db.getSessionUser = async () => ({ id: 8, login: "helper", role: "admin" });
+    assert.equal((await post(base, "https://evil.example", { type: "maintenance" })).status, 403, "cross-site");
+    assert.equal((await post(base, "http://localhost:8600", { type: "rm -rf" })).status, 400, "unknown job");
+  });
+});
+
+test("only owners change roles, and owners can't be blocked or deleted from the console", async () => {
+  const realIds = config.ADMIN_USER_IDS;
+  config.ADMIN_USER_IDS = ["42"];
+  const post = (base, path, body) =>
+    fetch(base + path, { method: "POST", headers: { cookie: "rl_session=x", origin: "http://localhost:8600", "content-type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    await withServer(async (base) => {
+      db.getUser = async (id) => ({ id, login: id === 42 ? "boss" : "someone" });
+      db.getSessionUser = async () => ({ id: 8, login: "helper", role: "admin" });
+      assert.equal((await post(base, "/api/admin/users/5/role", { role: "admin" })).status, 403, "admins can't grant roles");
+      assert.equal((await post(base, "/api/admin/users/42/block", {})).status, 400, "owners can't be blocked");
+      assert.equal((await post(base, "/api/admin/users/42/delete", { confirm: "boss" })).status, 400, "owners can't be deleted");
+      assert.equal((await post(base, "/api/admin/users/5/delete", { confirm: "wrong" })).status, 400, "deleting needs the username typed");
+    });
+  } finally {
+    config.ADMIN_USER_IDS = realIds;
+  }
+});
+
+test("the visit beacon answers 204 and ignores bots and malformed input", async () => {
+  const metrics = require("../src/metrics");
+  const chrome = "Mozilla/5.0 Chrome/120";
+  assert.equal(await metrics.beacon({ vid: "a".repeat(32), event: "view", page: "landing" }, { userAgent: "Googlebot/2.1" }), false);
+  assert.equal(await metrics.beacon({ vid: "not-hex", event: "view", page: "landing" }, { userAgent: chrome }), false);
+  assert.equal(await metrics.beacon({ vid: "a".repeat(32), event: "view", page: "/etc/passwd" }, { userAgent: chrome }), false);
+  await withServer(async (base) => {
+    const res = await fetch(base + "/api/beacon", {
+      method: "POST",
+      headers: { origin: "http://localhost:8600", "content-type": "application/json" },
+      body: JSON.stringify({ vid: "b".repeat(32), event: "view", page: "landing" }),
+    });
+    assert.equal(res.status, 204, "a database outage never shows up as a beacon error");
+  });
+});
+
+test("public config carries the announcement and feature flags (defaults when the database is down)", async () => {
+  await withServer(async (base) => {
+    const c = await (await fetch(base + "/api/config")).json();
+    assert.equal(c.announcement, null);
+    assert.equal(c.maintenance, false);
+    assert.equal(c.lookups, true);
+  });
+});
+
+test("analytics helpers: latency percentiles, time zones and referrer hosts", () => {
+  const metrics = require("../src/metrics");
+  const { percentile, localParts, minusDays } = metrics._test;
+  assert.equal(percentile({ b0: 90, b1: 5, b2: 5, b3: 0, b4: 0, b5: 0, b6: 0 }, 0.5), 50);
+  assert.equal(percentile({ b0: 90, b1: 4, b2: 6, b3: 0, b4: 0, b5: 0, b6: 0 }, 0.95), 250);
+  assert.equal(percentile({ b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0 }, 0.95), null);
+  assert.deepEqual(localParts(Date.parse("2026-03-01T20:30:00Z"), "Asia/Kolkata"), { date: "2026-03-02", hour: 2, weekday: 0 });
+  assert.equal(minusDays("2026-03-01", 1), "2026-02-28");
+  assert.equal(metrics.cleanHost("https://www.news.ycombinator.com/item?id=1"), "news.ycombinator.com");
+  assert.equal(metrics.cleanHost("javascript:alert(1)"), null);
+});
+
+test("blocking a network accepts addresses only, and IPv6 blocks the /56 like the rate limits", () => {
+  const { networkKey } = require("../src/admin");
+  const { clientKey } = require("../server");
+  assert.equal(networkKey("203.0.113.7", clientKey), "203.0.113.7");
+  assert.equal(networkKey("2001:db8:aaaa:bb01::1", clientKey), "2001:db8:aaaa:bb00::/56");
+  assert.equal(networkKey("example.com", clientKey), null);
+  assert.equal(networkKey("", clientKey), null);
 });
