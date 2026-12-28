@@ -135,6 +135,11 @@ Optional: `STACK_NAME`, `AWS_REGION`, and `DEPLOY_PUBLIC_URL` (when a custom dom
 | `GITHUB_TIMEOUT_MS` | `20000` | Give up on a GitHub request after this long |
 | `TRUST_PROXY` | `1` if `PUBLIC_URL` is https | Proxies in front of a self-hosted server (the AWS stack sets `loopback`) |
 
+## AWS console tour
+
+New to AWS? [See RepoLedger in the AWS Console](docs/aws-console/README.md): 8 screenshots of the running app, with the
+important settings numbered and explained.
+
 ## Limits
 
 - **New username lookups** are limited by GitHub, not AWS. A lookup costs ~7–15 GitHub requests per repository, so
