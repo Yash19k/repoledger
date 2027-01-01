@@ -496,12 +496,9 @@ async function analytics(range, tzRaw, { users = [] } = {}) {
   const breakdown = [];
   for (const d of curDays) breakdown.push(...(metrics.get(d) || []));
 
-  // Users: total over time, from when each signed up
-  const created = users.map((u) => Date.parse(u.created_at || 0)).filter(Number.isFinite).sort((a, b) => a - b);
-  const userSeries = current.map((k) => {
-    const end = hourly ? Date.parse(k) + HOUR : Date.parse(`${k}T23:59:59Z`);
-    return created.filter((t) => t <= end).length;
-  });
+  // Users: total over time, from the bucket (local day or hour) each signed up in. Bucket keys sort by time.
+  const joined = users.map((u) => Date.parse(u.created_at || 0)).filter(Number.isFinite).map(bucketOf);
+  const userSeries = current.map((k) => joined.filter((b) => b <= k).length);
 
   const curUniq = uniq(curVisitors);
   const prevUniq = uniq(prevVisitors);
@@ -534,7 +531,7 @@ async function analytics(range, tzRaw, { users = [] } = {}) {
       total_users: userSeries[i],
     })),
     active: { dau: usersIn(now - DAY), wau: usersIn(now - 7 * DAY), mau: usersIn(now - 30 * DAY) },
-    users: { total: users.length, new_in_range: created.filter((t) => t >= Date.parse(hourly ? current[0] : `${current[0]}T00:00:00Z`)).length },
+    users: { total: users.length, new_in_range: joined.filter((b) => b >= current[0]).length },
     heatmap: heat,
     pages: topList(breakdown, "P#", 20),
     referrers: topList(breakdown, "R#"),

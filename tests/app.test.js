@@ -949,6 +949,25 @@ test("analytics helpers: latency percentiles, time zones and referrer hosts", ()
   assert.equal(metrics.cleanHost("javascript:alert(1)"), null);
 });
 
+test("analytics counts sign-ups on the viewer's local day, not the UTC day", async (t) => {
+  const metrics = require("../src/metrics");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-10T12:00:00Z") });
+  db.client = () => ({ send: async () => ({ Items: [] }) });
+  // In India (UTC+5:30) both of these are just after midnight, while it's still the day before in UTC.
+  const users = [{ created_at: "2026-03-03T18:40:00Z" }, { created_at: "2026-03-09T18:40:00Z" }]; // 4 and 10 March, 00:10
+  const a = await metrics.analytics("7d", "Asia/Kolkata", { users });
+  assert.deepEqual(
+    a.series.map((d) => [d.t, d.total_users]),
+    [["2026-03-04", 1], ["2026-03-05", 1], ["2026-03-06", 1], ["2026-03-07", 1], ["2026-03-08", 1], ["2026-03-09", 1], ["2026-03-10", 2]]
+  );
+  assert.equal(a.users.new_in_range, 2);
+
+  const hourly = await metrics.analytics("24h", "Asia/Kolkata", { users });
+  assert.equal(hourly.series.find((h) => h.t === "2026-03-09T17:00:00.000Z").total_users, 1);
+  assert.equal(hourly.series.find((h) => h.t === "2026-03-09T18:00:00.000Z").total_users, 2);
+  assert.equal(hourly.users.new_in_range, 1);
+});
+
 test("blocking a network accepts addresses only, and IPv6 blocks the /56 like the rate limits", () => {
   const { networkKey } = require("../src/admin");
   const { clientKey } = require("../server");
