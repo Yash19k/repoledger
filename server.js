@@ -728,10 +728,10 @@ function createApp() {
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
-    // Malformed or oversized request bodies are the client's mistake, not a server error.
-    if (err.type === "entity.parse.failed" || err.type === "entity.too.large") {
-      return res.status(err.status || 400).json({ error: "Invalid request body." });
-    }
+    // Malformed URLs (/api/public/%E0) and unreadable request bodies are the client's mistake, not a server error.
+    // Only the body parser sets `type`; checking `status` alone would also match errors from GitHub's API.
+    if (err instanceof URIError && err.status === 400) return res.status(400).json({ error: "Invalid URL." });
+    if (err.type && err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: "Invalid request body." });
     console.error(err);
     metrics.recordError("web", `${req.method} ${req.path}`, err, { status: 500 });
     if (res.headersSent) return next(err);

@@ -300,6 +300,44 @@ test("a malformed request body is a 400, not a server error", async () => {
   });
 });
 
+test("a malformed URL or an unsupported body encoding is the client's error, not a server error", async () => {
+  const metrics = require("../src/metrics");
+  const realRecord = metrics.recordError;
+  const recorded = [];
+  metrics.recordError = async (...args) => recorded.push(args);
+  try {
+    await withServer(async (base) => {
+      const badUrl = await fetch(base + "/api/public/%E0");
+      assert.equal(badUrl.status, 400);
+      assert.deepEqual(await badUrl.json(), { error: "Invalid URL." });
+
+      const post = (headers) =>
+        fetch(base + "/auth/logout", { method: "POST", headers: { origin: "http://localhost:8600", "content-type": "application/json", ...headers }, body: "{}" });
+      assert.equal((await post({ "content-type": "application/json; charset=latin1" })).status, 415);
+      assert.equal((await post({ "content-encoding": "nope" })).status, 415);
+      assert.deepEqual(recorded, [], "client mistakes stay out of the admin console's Errors page");
+    });
+  } finally {
+    metrics.recordError = realRecord;
+  }
+});
+
+test("a GitHub error that reaches the error handler is still a server error", async () => {
+  const realLog = console.error;
+  console.error = () => {};
+  try {
+    signIn();
+    db.installationsForUser = async () => {
+      throw new github.GithubError(404, "Not Found", "https://api.github.com/x");
+    };
+    await withServer(async (base) => {
+      assert.equal((await fetch(base + "/api/me", { headers: { cookie: "rl_session=x" } })).status, 500);
+    });
+  } finally {
+    console.error = realLog;
+  }
+});
+
 test("issue counts don't include pull requests", async () => {
   const { collectRepo } = require("../src/collect-repo");
   const counts = { "pulls?state=open": 3, "pulls?state=closed": 10, "issues?state=closed": 25 };
