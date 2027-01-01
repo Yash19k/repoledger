@@ -185,6 +185,7 @@
     customFrom: isoDate(addDays(today(), -30)),
     customTo: isoDate(today()),
     data: null,
+    error: null, // why the last load failed, or null
     active: null,
     rendered: new Set(),
     muted: new Set(),
@@ -346,6 +347,19 @@
   function emptyState(sheet) {
     sheet.append(
       h("div", { class: "empty" }, h("strong", {}, "No records for this period."), "Try a longer time period or a different set of repositories.")
+    );
+  }
+
+  /** The numbers couldn't be loaded: say so, instead of claiming there are none. */
+  function loadError(sheet, message) {
+    sheet.append(
+      h(
+        "div",
+        { class: "empty", role: "alert" },
+        h("strong", {}, "Couldn't load the numbers."),
+        h("p", {}, message),
+        h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: refresh }, "Try again")
+      )
     );
   }
 
@@ -1482,7 +1496,8 @@
     if (!sheet) return;
     sheet.querySelectorAll(".js-plotly-plot").forEach((p) => Plotly.purge(p));
     sheet.replaceChildren();
-    SECTIONS[id].render(sheet, state.data);
+    if (state.error) loadError(sheet, state.error);
+    else SECTIONS[id].render(sheet, state.data);
     state.rendered.add(id);
   }
 
@@ -1512,11 +1527,14 @@
       const data = await api(url, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
       state.data = { ...EMPTY_DATA, ...data };
+      state.error = null;
     } catch (e) {
       if (e.name === "AbortError") return;
       if (e.status === 401) return (location.href = "/");
       console.error(e);
       state.data = { ...EMPTY_DATA };
+      // Without a status the request never got an answer, and the browser's own message ("Failed to fetch") is no help.
+      state.error = e.status ? e.message : "Check your internet connection, then try again.";
     } finally {
       if (inflight === ctrl) {
         inflight = null;
