@@ -355,6 +355,30 @@ test("issue counts don't include pull requests", async () => {
   assert.deepEqual(saved, [5, 15, 3, 10]);
 });
 
+test("commits by several deleted accounts are added up under 'unknown'", async () => {
+  const { collectRepo } = require("../src/collect-repo");
+  // GitHub reports a deleted account as a null author, one entry per account, fewest commits first.
+  const contributors = [
+    { author: null, total: 3 },
+    { author: { login: "me" }, total: 10 },
+    { author: null, total: 40 },
+  ];
+  const gh = {
+    json: async (path) => (path.endsWith("/stats/contributors") ? contributors : null),
+    paginate: async () => [],
+    totalCount: async () => 0,
+  };
+  let saved = null;
+  db.upsertContributors = async (_repo, rows) => (saved = rows);
+  db.upsertStarStats = async () => {};
+  db.upsertIssuePrStats = async () => {};
+  await collectRepo(gh, { full_name: "me/alpha", stargazers_count: 0, open_issues_count: 0 });
+  assert.deepEqual(saved, [
+    { author: "unknown", total: 43 },
+    { author: "me", total: 10 },
+  ]);
+});
+
 // ---------------------------------------------------------------------------
 // QA regressions (2026-11 hardening pass)
 // ---------------------------------------------------------------------------

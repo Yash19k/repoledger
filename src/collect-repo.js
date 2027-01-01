@@ -108,7 +108,13 @@ async function collectRepo(gh, repo, { traffic = false } = {}) {
   await step("contributors", async () => {
     const contribs = await gh.json(`${base}/stats/contributors`, { retry202: true });
     if (!Array.isArray(contribs) || !contribs.length) return;
-    const rows = contribs.map((c) => ({ author: c.author ? c.author.login : "unknown", total: c.total }));
+    // Deleted accounts come back with a null author. Add them up: the dashboard shows one row per author.
+    const totals = new Map();
+    for (const c of contribs) {
+      const author = c.author ? c.author.login : "unknown";
+      totals.set(author, (totals.get(author) || 0) + c.total);
+    }
+    const rows = [...totals].map(([author, total]) => ({ author, total }));
     await db.upsertContributors(name, rows);
     log.info(`  contributors: ${rows.length} rows`);
   });
